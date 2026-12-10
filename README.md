@@ -134,7 +134,7 @@ var status = ProviderVerdicts.ParseSpamStatus(value);          // also ParseSpam
   Provider verdict fields count only in the form the server writes them: above its own stamp (prepended), bottom-most
   in one block with a queue-id field equal to the queue id of the server's own `Received` (appended), or exactly once
   (firewalled). A sender can write none of these positions.
-- **Failing closed, never failing open:** DNS trouble yields `none` with `Temporary`, never `failed` and never
+- **Fail closed:** DNS trouble yields `none` with `Temporary`, never `failed` and never
   `verified`; a broken key server of another organization cannot turn a failure into a temporary result; a
   signature that does not count (`l=` short of the body, weak key, rsa-sha1) can only lower a verdict. One DNS
   failure does not matter: when the DMARC result is temporary but a DKIM signature whose `d=` is the From domain
@@ -144,7 +144,7 @@ var status = ProviderVerdicts.ParseSpamStatus(value);          // also ParseSpam
 - **RSA key validation.** Each key record is validated once with BouncyCastle's full default checks (a prime modulus
   is rejected) before MimeKit sees it; only then, on the calling thread and only around MimeKit's verifier calls,
   is the per-signature re-validation skipped. A process-wide skip is never used.
-- **No I/O, no reflection.** The library makes no system calls of its own (DNS goes through the caller's transport),
+- **No direct I/O or reflection.** The library makes no system calls of its own (DNS goes through the caller's transport),
   uses source-generated JSON and generated regular expressions, and is checked by the trim and AOT analyzers
   (`IsAotCompatible`). It is not thread-safe: use one evaluator and resolver per thread.
 - **Dependencies** are pinned with content hashes in `packages.lock.json` and restored in locked mode; the audit job

@@ -4,13 +4,14 @@ The code in this repository is MIT-licensed (`LICENSE`, Copyright (c) 2026 Tirio
 
 ## Bundled third-party code and data
 
-None. The fixture sets in `tests/fixtures/` (messages, DKIM keys, DNS zones and recorded verdicts) are synthetic,
-generated for this repository; every domain in them is under `.test`.
+None.
 
 ## Dependencies (not bundled)
 
-NuGet packages, pinned with content hashes in `packages.lock.json` and restored at build time; nothing from them is
-redistributed in this repository:
+Dependencies are not vendored: they are fetched at build time (Rust crates from crates.io, pinned in `Cargo.lock`) under their own licences, and the gate checks their licences (`cargo deny`, `deny.toml`). Nothing from them is redistributed in this repository:
 
-- [MimeKit](https://github.com/jstedfast/MimeKit) (`MimeKit.Cryptography`, MIT).
-- Tests: [xUnit.net](https://xunit.net/) v3 (Apache-2.0). Fuzzing: [SharpFuzz](https://github.com/Metalnem/sharpfuzz) (MIT).
+- `base64` (MIT OR Apache-2.0)
+- `ed25519-dalek` (BSD-3-Clause)
+- `pkcs1`, `pkcs8`, `rsa`, `sha2`, `signature` (MIT OR Apache-2.0)
+- `regex` (MIT OR Apache-2.0)
+- `serde`, `serde_json` (MIT OR Apache-2.0)

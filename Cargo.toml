@@ -1,0 +1,27 @@
+[package]
+name = "mail-auth"
+description = "Pure-Rust client-side email authentication library (DKIM, ARC, DMARC, header-only DKIM, delivery-time expiry, provider verdict binding) over a caller-supplied TXT transport"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.93.1"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+pkcs1 = { version = "0.7", default-features = false, features = ["std"] }
+pkcs8 = { version = "0.10", default-features = false, features = ["std"] }
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+signature = { version = "2.2", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

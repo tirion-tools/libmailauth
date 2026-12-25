@@ -1,6 +1,6 @@
 # libmailauth
 
-Client-side email authentication for .NET 10 (NativeAOT-compatible), built on [MimeKit](https://github.com/jstedfast/MimeKit) 5. Produces a single authentication verdict per message (`verified`, `verified_forwarded`, `unaligned`, `failed`, or `none`) from DKIM, ARC, DMARC, trusted `Authentication-Results` headers, and receiving-server spam verdict headers.
+Pure-Rust (`#![forbid(unsafe_code)]`) client-side email authentication library (`mail-auth`). Produces a single authentication verdict per message (`verified`, `verified_forwarded`, `unaligned`, `failed`, or `none`) from DKIM, ARC, DMARC, trusted `Authentication-Results` headers, and receiving-server spam verdict headers.
 
 ## What it does
 
@@ -8,36 +8,37 @@ Client-side email authentication for .NET 10 (NativeAOT-compatible), built on [M
 - **Stricter local rules:** rejects `l=` signatures shorter than the body, weak RSA keys (< 1,024 bits), `rsa-sha1`, and duplicate `From` headers; evaluates DKIM `x=` expiry at delivery time.
 - **Header-only DKIM:** verifies `b=` signatures before downloading full message bodies.
 - **Provider verdict binding:** binds SpamAssassin, amavis, rspamd, and Exchange Online headers strictly to the receiving server's stamp or queue ID.
-- **No direct I/O or reflection:** all DNS TXT lookups go through a caller-supplied `ITxtTransport` with bounded replies and caching.
+- **No network or filesystem I/O:** all DNS TXT lookups go through a caller-supplied `TxtTransport` with bounded replies, key validation, and caching.
 
 ## Usage
 
-```csharp
-using MailAuth;
+```rust
+use mail_auth::{
+    AuthEvaluator, AuthPolicy, BrokeredDnsResolver, MessageView, SealerSigners, VerdictConfig,
+};
 
-var dns = new BrokeredDnsResolver(persistedRows, transport, row => Persist(row));
-var evaluator = new AuthEvaluator(dns, registrableDomain);
-var policy = new AuthPolicy(
-    AuthservId: "mx.example.net",
-    ProviderSealers: [],
-    ForwarderSealers: [],
-    SealerSigners: SealerSigners.Shipped,
-    Verdicts: VerdictConfig.ForStampingServer("mx.example.net"));
+let mut dns = BrokeredDnsResolver::new(persisted_rows, &transport, |row| persist(row));
+let mut evaluator = AuthEvaluator::new(&mut dns, registrable_domain, now_unix);
+let policy = AuthPolicy {
+    authserv_id: Some("mx.example.net".into()),
+    sealer_signers: SealerSigners::shipped().clone(),
+    verdicts: Some(VerdictConfig::for_stamping_server("mx.example.net")),
+    ..AuthPolicy::default()
+};
 
-AuthOutcome full = evaluator.Evaluate(message, rawMessage, policy, deliveredAt);
-AuthOutcome headerOnly = evaluator.EvaluateHeaderOnly(message, headerBlock, rfc822Size, policy, deliveredAt);
+let full = evaluator.evaluate(MessageView { from_domain: Some("sender.example"), multiple_from_domains: false }, raw_message, &policy, Some(delivered_at));
+let header_only = evaluator.evaluate_header_only(MessageView { from_domain: Some("sender.example"), multiple_from_domains: false }, header_block, rfc822_size, &policy, Some(delivered_at));
 ```
 
 ## Testing
 
 ```sh
-tools/container.sh tools/gate.sh            # format, build, test, fuzz, audit
-tools/container.sh tools/gate.sh test       # xunit v3 tests only
+tools/container.sh tools/gate.sh            # fmt, clippy, test, audit
 ```
 
 ## Reference
 
-See [`docs/reference.md`](docs/reference.md) for MimeKit workaround tracking, delivery-time and history-rule semantics, parser bounds, test fixtures, and SharpFuzz targets.
+See [`docs/reference.md`](docs/reference.md) for policy semantics, delivery-time expiry, header-only DKIM, provider verdict binding, and parser bounds.
 
 ## Security and licence
 

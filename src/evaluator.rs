@@ -1,0 +1,1131 @@
+//! Receiving-client authentication evaluator (DKIM, ARC, DMARC, header-only DKIM, provider verdict binding).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ar::AuthenticationResults;
+use crate::arc::{ArcResult, verify_arc};
+use crate::dkim::{
+    DkimStatus, DkimVerification, HeaderField, header_length, parse_header_fields, verify_dkim,
+    verify_dkim_header_only,
+};
+use crate::dmarc::{DmarcPolicy, DmarcResult, DmarcStatus, verify_dmarc};
+use crate::dns::{BrokeredDnsResolver, KeyRecordState};
+use crate::policy::AuthPolicy;
+use crate::tags::Tags;
+
+/// Maximum DKIM signatures verified per message.
+pub const MAX_DKIM_SIGNATURES: usize = 5;
+/// Maximum cached organizational-domain lookups.
+pub const MAX_ORG_CACHE: usize = 4096;
+
+/// One DKIM signature entry reported in [`AuthOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimInfo {
+    pub d: String,
+    pub result: String,
+    pub signs_from: bool,
+    pub signs_list_fields: bool,
+}
+
+/// Complete authentication verdict of one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthOutcome {
+    /// `"provider_sealed"`, `"trusted_arh"`, `"local"`, or `"none"`.
+    pub source: String,
+    /// `"verified"`, `"verified_forwarded"`, `"unaligned"`, `"failed"`, or `"none"`.
+    pub verdict: String,
+    pub temporary: bool,
+    pub pending_open: bool,
+    pub verified_domain: Option<String>,
+    pub via_domain: Option<String>,
+    /// `"none"`, `"quarantine"`, `"reject"`, `"absent"`, or `None`.
+    pub policy: Option<String>,
+    pub ignored: u32,
+    pub reason: String,
+    pub dkim: Vec<DkimInfo>,
+    pub unsigned_dmarc_fail: bool,
+    pub key_gone: bool,
+    pub signing_evidence: bool,
+    pub dmarc_failed: bool,
+    pub relay_seal_without_dkim: bool,
+    pub sealed_aar: Option<AuthenticationResults>,
+}
+
+impl Default for AuthOutcome {
+    fn default() -> Self {
+        Self {
+            source: "none".to_string(),
+            verdict: "none".to_string(),
+            temporary: false,
+            pending_open: false,
+            verified_domain: None,
+            via_domain: None,
+            policy: None,
+            ignored: 0,
+            reason: String::new(),
+            dkim: Vec::new(),
+            unsigned_dmarc_fail: false,
+            key_gone: false,
+            signing_evidence: false,
+            dmarc_failed: false,
+            relay_seal_without_dkim: false,
+            sealed_aar: None,
+        }
+    }
+}
+
+/// Parser-agnostic view of a message's `From` domain for [`AuthEvaluator`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MessageView<'a> {
+    /// Lower-cased domain of the first `From` mailbox (when parseable).
+    pub from_domain: Option<&'a str>,
+    /// True when the `From` header(s) contain mailboxes with more than one distinct domain
+    /// (RFC 7489 §6.6.1: DMARC returns `PermError`).
+    pub multiple_from_domains: bool,
+}
+
+/// Receiving-client authentication evaluator (DKIM, ARC, DMARC, header-only, forwarder binding).
+pub struct AuthEvaluator<'a, 'b, F: Fn(&str) -> Option<String>> {
+    dns: &'a mut BrokeredDnsResolver<'b>,
+    registrable: F,
+    org_domains: HashMap<String, String>,
+    now: i64,
+}
+
+impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
+    pub fn new(dns: &'a mut BrokeredDnsResolver<'b>, registrable: F, now: i64) -> Self {
+        Self {
+            dns,
+            registrable,
+            org_domains: HashMap::new(),
+            now,
+        }
+    }
+
+    /// Alignment used only when no DMARC record applies: equal or one a subdomain of the other.
+    #[must_use]
+    pub fn related(a: &str, b: &str) -> bool {
+        let a = a.to_ascii_lowercase();
+        let a = a.trim_end_matches('.');
+        let b = b.to_ascii_lowercase();
+        let b = b.trim_end_matches('.');
+        a == b
+            || (a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'.')
+            || (b.len() > a.len() && b.ends_with(a) && b.as_bytes()[b.len() - a.len() - 1] == b'.')
+    }
+
+    /// Identical domains (case and trailing dot aside): aligned under both `adkim=s` and `adkim=r`.
+    #[must_use]
+    pub fn identical(d: Option<&str>, author: Option<&str>) -> bool {
+        let (Some(d), Some(a)) = (d, author) else {
+            return false;
+        };
+        d.trim_end_matches('.')
+            .eq_ignore_ascii_case(a.trim_end_matches('.'))
+    }
+
+    /// Validates an LDH (+ `_`) domain name, returning normalized lower-case form.
+    #[must_use]
+    pub fn try_ldh(s: Option<&str>) -> Option<String> {
+        let norm = s?.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() || norm.len() > 253 {
+            return None;
+        }
+        for label in norm.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || !label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return None;
+            }
+        }
+        Some(norm)
+    }
+
+    fn same_org_strict(&self, d: &str, author: Option<&str>) -> bool {
+        let Some(author) = author else {
+            return false;
+        };
+        if d.eq_ignore_ascii_case(author) {
+            return true;
+        }
+        let d_norm = d.to_ascii_lowercase();
+        let d_norm = d_norm.trim_end_matches('.');
+        matches!(
+            ((self.registrable)(d_norm), (self.registrable)(author)),
+            (Some(a), Some(b)) if a == b
+        )
+    }
+
+    fn same_organization(&self, d: &str, author: Option<&str>) -> bool {
+        let Some(author) = author else {
+            return false;
+        };
+        Self::related(d, author) || self.same_org_strict(d, Some(author))
+    }
+
+    fn org_domain(&mut self, domain: &str) -> String {
+        let dom = domain.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(hit) = self.org_domains.get(&dom) {
+            return hit.clone();
+        }
+        let org = (self.registrable)(&dom).unwrap_or_else(|| dom.clone());
+        if self.org_domains.len() >= MAX_ORG_CACHE {
+            self.org_domains.clear();
+        }
+        self.org_domains.insert(dom, org.clone());
+        org
+    }
+
+    /// Full verification over the complete raw message bytes.
+    pub fn evaluate(
+        &mut self,
+        msg: MessageView<'_>,
+        raw: &[u8],
+        policy: &AuthPolicy,
+        delivered_at: Option<i64>,
+    ) -> AuthOutcome {
+        let hdr_len = header_length(raw);
+        let fields = parse_header_fields(&raw[..hdr_len]);
+        let body = &raw[hdr_len..];
+        let mut o = self.evaluate_core(msg, &fields, body, policy, delivered_at);
+        self.apply_history(&fields, msg, &mut o);
+        o
+    }
+
+    /// Header-only verification (body not downloaded yet; `size` is total RFC 822 size).
+    pub fn evaluate_header_only(
+        &mut self,
+        msg: MessageView<'_>,
+        header: &[u8],
+        size: u64,
+        policy: &AuthPolicy,
+        delivered_at: Option<i64>,
+    ) -> AuthOutcome {
+        let fields = parse_header_fields(header);
+        let mut o = self.evaluate_header_only_core(
+            msg,
+            &fields,
+            header.len() as u64,
+            size,
+            policy,
+            delivered_at,
+        );
+        self.apply_history(&fields, msg, &mut o);
+        o
+    }
+
+    fn apply_history(&self, fields: &[HeaderField], msg: MessageView<'_>, o: &mut AuthOutcome) {
+        let from_count = fields.iter().filter(|f| f.name == "from").count();
+        let author = if from_count == 1 {
+            msg.from_domain
+                .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        } else {
+            None
+        };
+        o.signing_evidence = author.as_deref().is_some_and(|a| {
+            o.dkim
+                .iter()
+                .any(|k| k.result == "pass" && self.same_org_strict(&k.d, Some(a)))
+        });
+        if o.source != "local" || o.verdict != "failed" || author.is_none() || !o.dmarc_failed {
+            return;
+        }
+        let author = author.as_deref().unwrap();
+        let sigs: Vec<&HeaderField> = fields
+            .iter()
+            .filter(|f| f.name == "dkim-signature")
+            .collect();
+        if sigs.is_empty() {
+            o.unsigned_dmarc_fail = true;
+            return;
+        }
+        let counted: Vec<Tags> = sigs
+            .iter()
+            .take(MAX_DKIM_SIGNATURES)
+            .map(|h| Tags::parse(h.value()))
+            .collect();
+        let own: Vec<&Tags> = counted
+            .iter()
+            .filter(|t| {
+                Self::try_ldh(t.get("d")).is_some_and(|d| self.same_org_strict(&d, Some(author)))
+            })
+            .collect();
+        let target: Vec<&Tags> = if !own.is_empty() {
+            own
+        } else {
+            counted.iter().collect()
+        };
+        o.key_gone = target.iter().all(|t| {
+            let (Some(d), Some(sel)) = (Self::try_ldh(t.get("d")), Self::try_ldh(t.get("s")))
+            else {
+                return false;
+            };
+            matches!(
+                self.dns.key_state(&format!("{sel}._domainkey.{d}")),
+                KeyRecordState::Missing | KeyRecordState::Revoked
+            )
+        });
+    }
+
+    fn evaluate_core(
+        &mut self,
+        msg: MessageView<'_>,
+        fields: &[HeaderField],
+        body: &[u8],
+        policy: &AuthPolicy,
+        delivered_at: Option<i64>,
+    ) -> AuthOutcome {
+        let mut o = AuthOutcome::default();
+        let from_count = fields.iter().filter(|f| f.name == "from").count();
+        let author = if from_count == 1 {
+            msg.from_domain
+                .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        } else {
+            None
+        };
+        let (design_arh, ignored) = Self::trusted_arh(fields, policy);
+        o.ignored = ignored;
+
+        let arc = if !policy.provider_sealers.is_empty() || !policy.forwarder_sealers.is_empty() {
+            Some(verify_arc(self.dns, fields, body))
+        } else {
+            None
+        };
+
+        if policy.authserv_id.is_some() && !policy.provider_sealers.is_empty() {
+            if let Some((inst, sealer_d, aar)) =
+                Self::sealed_by(arc.as_ref(), &policy.provider_sealers)
+                && AuthPolicy::matches(policy.authserv_id.as_deref(), Some(&aar.authserv_id))
+            {
+                o.source = "provider_sealed".to_string();
+                let (verdict, reason, pol) =
+                    Self::from_results(&aar, author.as_deref(), from_count, true);
+                Self::fill_from_results(&mut o, &aar, verdict, reason, pol, author.as_deref());
+                o.reason = format!(
+                    "ARC-Authentication-Results i={inst} sealed by {sealer_d}: {}",
+                    o.reason
+                );
+                o.sealed_aar = Some(aar);
+                o.relay_seal_without_dkim =
+                    self.detect_relay_seal_without_dkim(fields, author.as_deref(), &o, policy);
+                return o;
+            }
+            if design_arh.is_some() {
+                o.ignored += 1;
+            }
+        } else if policy.authserv_id.is_some()
+            && let Some(arh) = design_arh
+        {
+            o.source = "trusted_arh".to_string();
+            let (verdict, reason, pol) =
+                Self::from_results(&arh, author.as_deref(), from_count, false);
+            Self::fill_from_results(&mut o, &arh, verdict, reason, pol, author.as_deref());
+            o.relay_seal_without_dkim =
+                self.detect_relay_seal_without_dkim(fields, author.as_deref(), &o, policy);
+            return o;
+        }
+
+        self.local_verify(
+            &mut o,
+            fields,
+            body,
+            author.as_deref(),
+            msg.multiple_from_domains,
+            from_count,
+            policy,
+            arc.as_ref(),
+            delivered_at,
+        );
+        o
+    }
+
+    fn evaluate_header_only_core(
+        &mut self,
+        msg: MessageView<'_>,
+        fields: &[HeaderField],
+        header_len: u64,
+        size: u64,
+        policy: &AuthPolicy,
+        delivered_at: Option<i64>,
+    ) -> AuthOutcome {
+        let mut o = AuthOutcome::default();
+        let from_count = fields.iter().filter(|f| f.name == "from").count();
+        let author = if from_count == 1 {
+            msg.from_domain
+                .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        } else {
+            None
+        };
+        let (design_arh, ignored) = Self::trusted_arh(fields, policy);
+        o.ignored = ignored;
+
+        if policy.authserv_id.is_some()
+            && policy.provider_sealers.is_empty()
+            && let Some(arh) = design_arh
+        {
+            o.source = "trusted_arh".to_string();
+            let (verdict, reason, pol) =
+                Self::from_results(&arh, author.as_deref(), from_count, false);
+            Self::fill_from_results(&mut o, &arh, verdict, reason, pol, author.as_deref());
+            o.relay_seal_without_dkim =
+                self.detect_relay_seal_without_dkim(fields, author.as_deref(), &o, policy);
+            return o;
+        }
+        if !policy.provider_sealers.is_empty() && design_arh.is_some() {
+            o.ignored += 1;
+        }
+
+        o.source = "local".to_string();
+        if from_count != 1 {
+            o.verdict = if from_count == 0 { "none" } else { "failed" }.to_string();
+            o.reason = format!("{from_count} From headers");
+            return o;
+        }
+
+        let raw_body_len = size.saturating_sub(header_len);
+        let list_fields = Self::list_fields(fields);
+        let mut results = Vec::new();
+        for (idx, f) in fields.iter().enumerate() {
+            if f.name != "dkim-signature" {
+                continue;
+            }
+            if results.len() >= MAX_DKIM_SIGNATURES {
+                break;
+            }
+            let r = verify_dkim_header_only(self.dns, fields, idx, raw_body_len, delivered_at);
+            if let Some(dn) = Self::try_ldh(Some(&r.domain)) {
+                o.dkim.push(DkimInfo {
+                    d: dn,
+                    result: r.status.as_str().to_string(),
+                    signs_from: Self::signs_all(&r.tags, &["from"]),
+                    signs_list_fields: !list_fields.is_empty()
+                        && Self::signs_all(&r.tags, &list_fields),
+                });
+            }
+            let adjusted_status = match r.status {
+                DkimStatus::Pass => DkimStatus::Pass,
+                DkimStatus::TempError if self.same_organization(&r.domain, author.as_deref()) => {
+                    DkimStatus::TempError
+                }
+                _ => DkimStatus::Fail,
+            };
+            results.push(DkimVerification {
+                status: adjusted_status,
+                ..r
+            });
+        }
+
+        let dm = if author.is_some() && msg.multiple_from_domains {
+            DmarcResult {
+                status: DmarcStatus::PermError,
+                policy: None,
+                organizational_domain: None,
+                aligned_dkim_domain: None,
+            }
+        } else {
+            verify_dmarc(self.dns, author.as_deref(), &results, &self.registrable)
+        };
+        o.policy = if dm.status == DmarcStatus::None {
+            Some("absent".to_string())
+        } else {
+            dm.policy.map(|p| p.as_str().to_string())
+        };
+        let any_pass = results.iter().any(|r| r.status == DkimStatus::Pass);
+
+        match dm.status {
+            DmarcStatus::Pass => {
+                o.pending_open = true;
+                o.reason = format!(
+                    "aligned signature d={} with valid b=; body hash checked at open",
+                    dm.aligned_dkim_domain.as_deref().unwrap_or("")
+                );
+            }
+            DmarcStatus::Fail => {
+                o.verdict = "failed".to_string();
+                o.dmarc_failed = true;
+                o.reason = format!(
+                    "no aligned signature with a valid b= (p={}); decided without the body",
+                    o.policy.as_deref().unwrap_or("")
+                );
+            }
+            DmarcStatus::TempError
+                if results.iter().any(|r| {
+                    r.status == DkimStatus::Pass
+                        && Self::identical(Some(&r.domain), author.as_deref())
+                }) =>
+            {
+                o.pending_open = true;
+                o.reason = "signature for the From domain itself with valid b=; DMARC record not available; body hash checked at open".to_string();
+            }
+            DmarcStatus::TempError => {
+                o.temporary = true;
+                o.reason = "temporary DNS failure; retried at next sync".to_string();
+            }
+            DmarcStatus::PermError => {
+                o.reason = "DMARC permerror".to_string();
+            }
+            DmarcStatus::None if any_pass => {
+                o.pending_open = true;
+                o.reason = "valid b= without a DMARC record; body hash checked at open".to_string();
+            }
+            DmarcStatus::None if results.iter().any(|r| r.status == DkimStatus::TempError) => {
+                o.temporary = true;
+                o.reason = "temporary DNS failure; retried at next sync".to_string();
+            }
+            DmarcStatus::None => {
+                o.reason = if results.is_empty() {
+                    "unsigned, no DMARC record"
+                } else {
+                    "no valid signature, no DMARC record"
+                }
+                .to_string();
+            }
+        }
+
+        // Pre-warm ARC sealer keys and mark pending_open if a listed sealer signed this message.
+        let mut sealers: Vec<&str> = policy.provider_sealers.iter().map(String::as_str).collect();
+        sealers.extend(policy.forwarder_sealers.iter().map(String::as_str));
+        if !sealers.is_empty() {
+            let mut listed_seal = false;
+            for f in fields {
+                if f.name != "arc-seal" && f.name != "arc-message-signature" {
+                    continue;
+                }
+                let t = Tags::parse(f.value());
+                let (Some(d), Some(sel)) = (Self::try_ldh(t.get("d")), Self::try_ldh(t.get("s")))
+                else {
+                    continue;
+                };
+                self.dns.query_txt(&format!("{sel}._domainkey.{d}"));
+                if f.name == "arc-seal" {
+                    let _ = self.org_domain(&d);
+                    if sealers.iter().any(|s| s.eq_ignore_ascii_case(&d)) {
+                        listed_seal = true;
+                    }
+                }
+            }
+            if listed_seal && o.verdict != "verified" {
+                o.verdict = "none".to_string();
+                o.pending_open = true;
+                o.temporary = false;
+                o.reason
+                    .push_str("; sealed results of a trusted sealer are checked at open");
+            }
+        }
+
+        o
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn local_verify(
+        &mut self,
+        o: &mut AuthOutcome,
+        fields: &[HeaderField],
+        body: &[u8],
+        author: Option<&str>,
+        multiple_from_domains: bool,
+        from_count: usize,
+        policy: &AuthPolicy,
+        arc: Option<&ArcResult>,
+        delivered_at: Option<i64>,
+    ) {
+        o.source = "local".to_string();
+        let list_fields = Self::list_fields(fields);
+        let mut results = Vec::new();
+        for (idx, f) in fields.iter().enumerate() {
+            if f.name != "dkim-signature" {
+                continue;
+            }
+            if results.len() >= MAX_DKIM_SIGNATURES {
+                break;
+            }
+            let r = verify_dkim(self.dns, fields, idx, body, delivered_at, self.now);
+            if let Some(dn) = Self::try_ldh(Some(&r.domain)) {
+                o.dkim.push(DkimInfo {
+                    d: dn,
+                    result: r.status.as_str().to_string(),
+                    signs_from: Self::signs_all(&r.tags, &["from"]),
+                    signs_list_fields: !list_fields.is_empty()
+                        && Self::signs_all(&r.tags, &list_fields),
+                });
+            }
+            results.push(r);
+        }
+
+        // Only TempError on From's organization counts as TempError for DMARC.
+        let for_dmarc: Vec<DkimVerification> = results
+            .iter()
+            .map(|r| {
+                if r.status == DkimStatus::TempError && !self.same_organization(&r.domain, author) {
+                    DkimVerification {
+                        status: DkimStatus::Fail,
+                        ..r.clone()
+                    }
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+
+        let dm = if author.is_some() && multiple_from_domains {
+            DmarcResult {
+                status: DmarcStatus::PermError,
+                policy: None,
+                organizational_domain: None,
+                aligned_dkim_domain: None,
+            }
+        } else {
+            verify_dmarc(self.dns, author, &for_dmarc, &self.registrable)
+        };
+        o.policy = if dm.status == DmarcStatus::None {
+            Some("absent".to_string())
+        } else {
+            dm.policy.map(|p| p.as_str().to_string())
+        };
+
+        if from_count != 1 {
+            o.verdict = if from_count == 0 { "none" } else { "failed" }.to_string();
+            o.reason = format!("{from_count} From headers");
+        } else {
+            match dm.status {
+                DmarcStatus::Pass => {
+                    o.verdict = "verified".to_string();
+                    o.reason = format!(
+                        "DMARC pass, aligned d={}",
+                        dm.aligned_dkim_domain.as_deref().unwrap_or("")
+                    );
+                }
+                DmarcStatus::Fail => {
+                    o.verdict = "failed".to_string();
+                    o.dmarc_failed = true;
+                    o.reason = format!("DMARC fail (p={})", o.policy.as_deref().unwrap_or(""));
+                }
+                DmarcStatus::TempError
+                    if for_dmarc.iter().any(|r| {
+                        r.status == DkimStatus::Pass && Self::identical(Some(&r.domain), author)
+                    }) =>
+                {
+                    o.verdict = "verified".to_string();
+                    o.reason = "DKIM pass for the From domain itself; DMARC record not available"
+                        .to_string();
+                }
+                DmarcStatus::TempError => {
+                    o.temporary = true;
+                    o.reason = "temporary DNS failure; retried at next sync".to_string();
+                }
+                DmarcStatus::PermError => {
+                    o.reason = "DMARC permerror".to_string();
+                }
+                DmarcStatus::None => {
+                    let passes: Vec<&DkimVerification> = for_dmarc
+                        .iter()
+                        .filter(|r| r.status == DkimStatus::Pass && !r.domain.is_empty())
+                        .collect();
+                    if let Some(a) = author
+                        && passes.iter().any(|r| Self::related(&r.domain, a))
+                    {
+                        o.verdict = "verified".to_string();
+                        o.reason = "DKIM pass aligned, no DMARC record".to_string();
+                    } else if let Some(first) = passes.first() {
+                        o.verdict = "unaligned".to_string();
+                        o.via_domain = Self::try_ldh(Some(&first.domain));
+                        o.reason = "DKIM pass for another domain, no DMARC record".to_string();
+                    } else if for_dmarc.iter().any(|r| r.status == DkimStatus::TempError) {
+                        o.temporary = true;
+                        o.reason = "temporary DNS failure; retried at next sync".to_string();
+                    } else {
+                        o.reason = if results.is_empty() {
+                            "unsigned, no DMARC record"
+                        } else {
+                            "no valid signature, no DMARC record"
+                        }
+                        .to_string();
+                    }
+                }
+            }
+        }
+
+        if o.verdict == "verified" {
+            o.verified_domain = author.map(ToString::to_string);
+        }
+        if o.verdict == "failed"
+            && let Some(a) = author
+            && !policy.forwarder_sealers.is_empty()
+            && let Some(sealed) = Self::sealed_by(arc, &policy.forwarder_sealers)
+        {
+            self.apply_forwarded(o, fields, &results, sealed, a, &dm, policy);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_forwarded(
+        &mut self,
+        o: &mut AuthOutcome,
+        fields: &[HeaderField],
+        results: &[DkimVerification],
+        sealed: (u32, String, AuthenticationResults),
+        author: &str,
+        dm: &DmarcResult,
+        policy: &AuthPolicy,
+    ) {
+        let (inst, sealer_d, aar) = sealed;
+        let dmarc = aar.results.iter().find(|m| m.method == "dmarc");
+        let hf = dmarc.and_then(|m| m.prop("header", "from"));
+        let dmarc_pass = dmarc.is_some_and(|m| {
+            m.result == "pass" && hf.is_some_and(|h| h.eq_ignore_ascii_case(author))
+        });
+        let org = dm
+            .organizational_domain
+            .as_deref()
+            .unwrap_or(author)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let mut aligned_d = None;
+        if !dmarc_pass && dmarc.is_none() {
+            for m in aar
+                .results
+                .iter()
+                .filter(|m| m.method == "dkim" && m.result == "pass")
+            {
+                if let Some(d) = m.prop("header", "d") {
+                    let dn = d.trim_end_matches('.').to_ascii_lowercase();
+                    if dn == org || dn.ends_with(&format!(".{org}")) {
+                        aligned_d = Some(dn);
+                        break;
+                    }
+                }
+            }
+        }
+        if !dmarc_pass && aligned_d.is_none() {
+            return;
+        }
+        match self.sealer_signature(fields, results, &sealer_d, author, policy) {
+            Ok(signer) => {
+                o.verdict = "verified_forwarded".to_string();
+                o.verified_domain = Some(author.to_string());
+                o.via_domain = Some(sealer_d.clone());
+                o.reason = format!(
+                    "forwarded via {sealer_d} (ARC i={inst}, sealer DKIM d={signer}); local {}",
+                    o.reason
+                );
+            }
+            Err(refusal) => {
+                o.reason.push_str(&format!(
+                    "; trusted sealer {sealer_d} not honoured: {refusal}"
+                ));
+            }
+        }
+    }
+
+    fn sealer_signature(
+        &mut self,
+        fields: &[HeaderField],
+        results: &[DkimVerification],
+        sealer: &str,
+        author: &str,
+        policy: &AuthPolicy,
+    ) -> Result<String, String> {
+        let org = self.org_domain(sealer);
+        let pairs = policy
+            .sealer_signers
+            .get(&org)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut required: Vec<String> = vec!["from".to_string()];
+        for lf in Self::list_fields(fields) {
+            if !required.contains(&lf) {
+                required.push(lf);
+            }
+        }
+        let req_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+        let list_id = Self::list_id(fields);
+
+        let mut why: Option<String> = None;
+        for r in results {
+            let d = r.domain.trim_end_matches('.').to_ascii_lowercase();
+            if Self::try_ldh(Some(&d)).is_none() {
+                continue;
+            }
+            let d_org = self.org_domain(&d);
+            let accepted = d_org == org
+                || pairs.iter().any(|p| {
+                    if !p.tenant {
+                        d_org == p.signer
+                    } else {
+                        d.ends_with(&format!(".{}", p.signer))
+                            && (d == author
+                                || list_id
+                                    .as_deref()
+                                    .is_some_and(|lid| lid == d || lid.ends_with(&format!(".{d}"))))
+                    }
+                });
+            if !accepted {
+                continue;
+            }
+            if r.status != DkimStatus::Pass {
+                why.get_or_insert_with(|| format!("sealer DKIM d={d} {:?}", r.status));
+                continue;
+            }
+            if !Self::signs_all(&r.tags, &req_refs) {
+                why.get_or_insert_with(|| {
+                    format!("sealer DKIM d={d} does not sign From and every List-* field")
+                });
+                continue;
+            }
+            return Ok(d);
+        }
+        Err(why.unwrap_or_else(|| format!("no DKIM signature by {org} or a signer listed for it")))
+    }
+
+    fn trusted_arh(
+        fields: &[HeaderField],
+        policy: &AuthPolicy,
+    ) -> (Option<AuthenticationResults>, u32) {
+        let mut trusted = None;
+        let mut ignored = 0u32;
+        for f in fields {
+            if f.name != "authentication-results" {
+                continue;
+            }
+            if trusted.is_none()
+                && policy.authserv_id.is_some()
+                && let Some(ar) = AuthenticationResults::parse(f.value())
+                && AuthPolicy::matches(policy.authserv_id.as_deref(), Some(&ar.authserv_id))
+            {
+                trusted = Some(ar);
+            } else {
+                ignored += 1;
+            }
+        }
+        (trusted, ignored)
+    }
+
+    fn sealed_by(
+        arc: Option<&ArcResult>,
+        sealers: &[String],
+    ) -> Option<(u32, String, AuthenticationResults)> {
+        let arc = arc?;
+        if !arc.pass {
+            return None;
+        }
+        let mut best: Option<(u32, String, AuthenticationResults)> = None;
+        for x in &arc.instances {
+            if let Some(aar) = &x.aar
+                && sealers.iter().any(|s| s.eq_ignore_ascii_case(&x.domain))
+                && best.as_ref().is_none_or(|b| x.instance > b.0)
+            {
+                best = Some((x.instance, x.domain.clone(), aar.clone()));
+            }
+        }
+        best
+    }
+
+    fn from_results(
+        ar: &AuthenticationResults,
+        author_domain: Option<&str>,
+        from_count: usize,
+        sealed_results: bool,
+    ) -> (&'static str, String, Option<String>) {
+        if from_count != 1 {
+            return ("failed", format!("{from_count} From headers"), None);
+        }
+        let mut policy: Option<String> = None;
+        if let Some(dmarc) = ar.results.iter().find(|m| m.method == "dmarc") {
+            let hf = dmarc.prop("header", "from");
+            if hf.is_none()
+                || author_domain.is_none()
+                || hf
+                    .zip(author_domain)
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                policy = dmarc
+                    .prop("policy", "dmarc")
+                    .and_then(DmarcPolicy::parse)
+                    .map(|p| p.as_str().to_string());
+                if policy.is_none()
+                    && sealed_results
+                    && let Some(act) = &dmarc.action
+                {
+                    let trimmed = act.to_ascii_lowercase();
+                    let trimmed = trimmed.trim_start_matches('o');
+                    policy = match trimmed {
+                        "reject" => Some("reject".to_string()),
+                        "quarantine" => Some("quarantine".to_string()),
+                        _ => None,
+                    };
+                }
+                match dmarc.result.as_str() {
+                    "pass" => {
+                        return (
+                            "verified",
+                            format!("dmarc=pass ({})", ar.authserv_id),
+                            policy,
+                        );
+                    }
+                    "fail" => {
+                        return ("failed", format!("dmarc=fail ({})", ar.authserv_id), policy);
+                    }
+                    "temperror" | "permerror" => {
+                        return ("none", format!("dmarc={}", dmarc.result), policy);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sealed_results
+            && ar
+                .results
+                .iter()
+                .any(|m| m.method == "compauth" && m.result == "fail")
+        {
+            return (
+                "failed",
+                "compauth=fail in the provider's sealed results".to_string(),
+                policy,
+            );
+        }
+        let mut any_pass = false;
+        let mut aligned = false;
+        for m in ar
+            .results
+            .iter()
+            .filter(|m| m.method == "dkim" && m.result == "pass")
+        {
+            any_pass = true;
+            let d = m.prop("header", "d").or_else(|| {
+                m.prop("header", "i")
+                    .and_then(|i| i.rsplit_once('@').map(|(_, dom)| dom))
+            });
+            if let (Some(d), Some(a)) = (d, author_domain)
+                && Self::related(d, a)
+            {
+                aligned = true;
+            }
+        }
+        if aligned {
+            (
+                "verified",
+                "dkim=pass aligned, no DMARC record".to_string(),
+                policy,
+            )
+        } else if any_pass {
+            (
+                "unaligned",
+                "dkim=pass for another domain".to_string(),
+                policy,
+            )
+        } else {
+            (
+                "none",
+                "no passing authentication in trusted results".to_string(),
+                policy,
+            )
+        }
+    }
+
+    fn fill_from_results(
+        o: &mut AuthOutcome,
+        ar: &AuthenticationResults,
+        verdict: &str,
+        reason: String,
+        policy: Option<String>,
+        author: Option<&str>,
+    ) {
+        o.verdict = verdict.to_string();
+        o.policy = policy;
+        o.reason = reason;
+        for m in ar.results.iter().filter(|m| m.method == "dkim") {
+            if o.dkim.len() >= MAX_DKIM_SIGNATURES {
+                break;
+            }
+            let d = m.prop("header", "d").or_else(|| {
+                m.prop("header", "i")
+                    .and_then(|i| i.rsplit_once('@').map(|(_, dom)| dom))
+            });
+            if let Some(dn) = Self::try_ldh(d) {
+                o.dkim.push(DkimInfo {
+                    d: dn,
+                    result: m.result.clone(),
+                    signs_from: false,
+                    signs_list_fields: false,
+                });
+            }
+        }
+        if o.verdict == "verified" {
+            o.verified_domain = author.map(ToString::to_string);
+        } else if o.verdict == "unaligned" {
+            o.via_domain = o
+                .dkim
+                .iter()
+                .find(|x| x.result == "pass")
+                .map(|x| x.d.clone());
+        }
+    }
+
+    /// Detects SoftSeal-style multi-tenant relay spoofing: the receiving server reported
+    /// `dmarc=pass` (via SPF or an upstream ARC seal) with NO aligned passing DKIM signature for
+    /// `From:`, AND the message carries either an upstream `ARC-Seal` from a third-party domain
+    /// (neither `From`'s organization nor our own receiving provider sealer) or an
+    /// `X-OriginatorOrg` header from a different organization than `From:`.
+    fn detect_relay_seal_without_dkim(
+        &mut self,
+        fields: &[HeaderField],
+        author: Option<&str>,
+        o: &AuthOutcome,
+        policy: &AuthPolicy,
+    ) -> bool {
+        if o.verdict != "verified" {
+            return false;
+        }
+        let Some(author) = author else {
+            return false;
+        };
+        let author_org = self.org_domain(author);
+        if o.dkim
+            .iter()
+            .any(|k| k.result == "pass" && self.same_org_strict(&k.d, Some(author)))
+        {
+            return false;
+        }
+        let provider_orgs: Vec<String> = policy
+            .provider_sealers
+            .iter()
+            .map(|s| self.org_domain(s))
+            .collect();
+        for f in fields {
+            if f.name == "arc-seal" {
+                let tags = Tags::parse(f.value());
+                if let Some(d) = Self::try_ldh(tags.get("d")) {
+                    let seal_org = self.org_domain(&d);
+                    if seal_org != author_org && !provider_orgs.contains(&seal_org) {
+                        return true;
+                    }
+                }
+            } else if f.name == "x-originatororg"
+                && let Some(orig) = Self::try_ldh(Some(f.value()))
+                && self.org_domain(&orig) != author_org
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn signs_all(tags: &Tags, required: &[impl AsRef<str>]) -> bool {
+        let signed: HashSet<String> = tags
+            .get("h")
+            .unwrap_or("")
+            .split(':')
+            .map(|x| x.trim().to_ascii_lowercase())
+            .collect();
+        required.iter().all(|r| signed.contains(r.as_ref()))
+    }
+
+    fn list_fields(fields: &[HeaderField]) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in fields {
+            if f.name.starts_with("list-") && !out.contains(&f.name) {
+                out.push(f.name.clone());
+            }
+        }
+        out
+    }
+
+    fn list_id(fields: &[HeaderField]) -> Option<String> {
+        let lid = fields.iter().find(|f| f.name == "list-id")?.value();
+        let a = lid.find('<')?;
+        let b = lid[a + 1..].find('>')? + a + 1;
+        let inner = &lid[a + 1..b];
+        if inner.is_empty() || inner.len() > 255 || inner.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(inner.trim_end_matches('.').to_ascii_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{TxtReply, TxtStatus, TxtTransport};
+
+    struct EmptyDns;
+    impl TxtTransport for EmptyDns {
+        fn ask(&self, _name: &str) -> Option<TxtReply> {
+            Some(TxtReply {
+                status: TxtStatus::NxDomain,
+                records: Vec::new(),
+                ttl: 60,
+            })
+        }
+    }
+
+    fn simple_reg(d: &str) -> Option<String> {
+        let parts: Vec<&str> = d.trim_end_matches('.').split('.').collect();
+        if parts.len() >= 2 {
+            Some(format!(
+                "{}.{}",
+                parts[parts.len() - 2],
+                parts[parts.len() - 1]
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn softseal_foreign_arc_seal_and_mismatched_originator_without_dkim_are_flagged() {
+        let transport = EmptyDns;
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_700_000_000);
+        let mut ev = AuthEvaluator::new(&mut dns, simple_reg, 1_700_000_000);
+        let policy = AuthPolicy {
+            authserv_id: Some("mx.example.net".to_string()),
+            ..AuthPolicy::default()
+        };
+        let mv = MessageView {
+            from_domain: Some("github.com"),
+            multiple_from_domains: false,
+        };
+
+        // 1. SoftSeal pattern: server reports dmarc=pass via SPF/ARC with NO aligned DKIM, plus
+        //    foreign ARC-Seal d=microsoft.com -> relay_seal_without_dkim == true.
+        let softseal_raw = b"Authentication-Results: mx.example.net; dmarc=pass (p=REJECT) header.from=github.com; spf=pass\r\n\
+ARC-Seal: i=1; a=rsa-sha256; s=arcselector10001; d=microsoft.com; cv=none; b=AAAA\r\n\
+From: GitHub <noreply@github.com>\r\n\r\nhello";
+        let o1 = ev.evaluate(mv, softseal_raw, &policy, None);
+        assert_eq!(o1.source, "trusted_arh");
+        assert_eq!(o1.verdict, "verified");
+        assert!(o1.relay_seal_without_dkim);
+
+        // 2. Mismatched X-OriginatorOrg without aligned DKIM -> relay_seal_without_dkim == true.
+        let xorig_raw = b"Authentication-Results: mx.example.net; dmarc=pass (p=REJECT) header.from=github.com; spf=pass\r\n\
+X-OriginatorOrg: attacker-tenant.onmicrosoft.com\r\n\
+From: GitHub <noreply@github.com>\r\n\r\nhello";
+        let o2 = ev.evaluate(mv, xorig_raw, &policy, None);
+        assert!(o2.relay_seal_without_dkim);
+
+        // 3. Direct M365 outbound from contoso.com (X-OriginatorOrg matches From, no foreign ARC-Seal)
+        //    -> zero false positives (relay_seal_without_dkim == false).
+        let direct_m365 = b"Authentication-Results: mx.example.net; dmarc=pass (p=REJECT) header.from=contoso.com; spf=pass\r\n\
+X-OriginatorOrg: contoso.com\r\n\
+From: IT <it@contoso.com>\r\n\r\nhello";
+        let mv_contoso = MessageView {
+            from_domain: Some("contoso.com"),
+            multiple_from_domains: false,
+        };
+        let o3 = ev.evaluate(mv_contoso, direct_m365, &policy, None);
+        assert_eq!(o3.verdict, "verified");
+        assert!(!o3.relay_seal_without_dkim);
+
+        // 4. Legitimate mail WITH aligned dkim=pass header.d=github.com even with foreign ARC-Seal
+        //    -> relay_seal_without_dkim == false.
+        let legit_dkim = b"Authentication-Results: mx.example.net; dmarc=pass (p=REJECT) header.from=github.com; dkim=pass header.d=github.com\r\n\
+ARC-Seal: i=1; a=rsa-sha256; s=arcselector10001; d=microsoft.com; cv=none; b=AAAA\r\n\
+From: GitHub <noreply@github.com>\r\n\r\nhello";
+        let o4 = ev.evaluate(mv, legit_dkim, &policy, None);
+        assert_eq!(o4.verdict, "verified");
+        assert!(!o4.relay_seal_without_dkim);
+    }
+}

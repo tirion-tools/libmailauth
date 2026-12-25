@@ -1,0 +1,611 @@
+//! RFC 6376 / RFC 8463 DKIM verification, canonicalization, delivery-time expiry, and header-only verification.
+
+use std::collections::HashSet;
+
+use base64::Engine as _;
+use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
+use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+use rsa::traits::PublicKeyParts;
+use sha2::{Digest, Sha256};
+use signature::Verifier;
+
+use crate::dns::{BrokeredDnsResolver, DnsQueryStatus, parse_rsa_public_key};
+use crate::tags::Tags;
+
+/// One raw header field: lower-cased name and Latin-1 raw text with CRLF terminator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderField {
+    pub name: String,
+    pub raw: String,
+}
+
+impl HeaderField {
+    /// Returns the raw header value after the first `:` (without the trailing CRLF).
+    #[must_use]
+    pub fn value(&self) -> &str {
+        let after = self.raw.find(':').map_or("", |c| &self.raw[c + 1..]);
+        after.strip_suffix("\r\n").unwrap_or(after)
+    }
+}
+
+/// DKIM verification status for a single `DKIM-Signature` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DkimStatus {
+    Pass,
+    Fail,
+    TempError,
+    PermError,
+}
+
+impl DkimStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::TempError => "temperror",
+            Self::PermError => "permerror",
+        }
+    }
+}
+
+/// Outcome of verifying one `DKIM-Signature` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimVerification {
+    pub status: DkimStatus,
+    pub domain: String,
+    pub selector: String,
+    pub tags: Tags,
+}
+
+/// Byte offset of the end of the header block (including the separating blank line).
+#[must_use]
+pub fn header_length(raw: &[u8]) -> usize {
+    if let Some(pos) = find_bytes(raw, b"\r\n\r\n") {
+        return pos + 4;
+    }
+    if let Some(pos) = find_bytes(raw, b"\n\n") {
+        return pos + 2;
+    }
+    raw.len()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parses a raw header block into unfolded-boundary [`HeaderField`] entries (CRLF line endings).
+#[must_use]
+pub fn parse_header_fields(header: &[u8]) -> Vec<HeaderField> {
+    // Latin-1 decode (byte -> char) and normalize line endings to CRLF.
+    let mut text = String::with_capacity(header.len() + header.len() / 16);
+    let mut i = 0;
+    while i < header.len() {
+        let b = header[i];
+        if b == b'\r' && i + 1 < header.len() && header[i + 1] == b'\n' {
+            text.push_str("\r\n");
+            i += 2;
+        } else if b == b'\n' {
+            text.push_str("\r\n");
+            i += 1;
+        } else {
+            text.push(char::from(b));
+            i += 1;
+        }
+    }
+
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            break;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t')) && !cur.is_empty() {
+            cur.push_str(line);
+            cur.push_str("\r\n");
+            continue;
+        }
+        if !cur.is_empty() {
+            fields.push(make_field(std::mem::take(&mut cur)));
+        }
+        cur.push_str(line);
+        cur.push_str("\r\n");
+    }
+    if !cur.is_empty() {
+        fields.push(make_field(cur));
+    }
+    fields
+}
+
+fn make_field(raw: String) -> HeaderField {
+    // RFC 5322 obs-optional-field: `:` must appear on the first line; only trailing SP/HT before
+    // `:` is allowed, and all field-name bytes must be valid ftext (33..=126, excluding ':').
+    let first_line = raw.split("\r\n").next().unwrap_or("");
+    let name = match first_line.find(':') {
+        Some(c) if c > 0 => {
+            let field = first_line[..c].trim_end_matches([' ', '\t']);
+            if !field.is_empty() && field.bytes().all(|b| (33..=126).contains(&b) && b != b':') {
+                field.to_ascii_lowercase()
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    HeaderField { name, raw }
+}
+
+/// RFC 6376 §3.4.1 simple / §3.4.2 relaxed header canonicalization of one field.
+#[must_use]
+pub fn canonicalize_header(raw: &str, relaxed: bool) -> String {
+    if !relaxed {
+        return raw.to_string();
+    }
+    let Some(c) = raw.find(':') else {
+        return raw.to_string();
+    };
+    let name = raw[..c].trim().to_ascii_lowercase();
+    let mut v = String::with_capacity(raw.len());
+    let mut ws = false;
+    let rest = raw[c + 1..].replace("\r\n", "");
+    for ch in rest.chars() {
+        if ch == ' ' || ch == '\t' {
+            ws = true;
+            continue;
+        }
+        if ws && !v.is_empty() {
+            v.push(' ');
+        }
+        ws = false;
+        v.push(ch);
+    }
+    format!("{name}:{v}\r\n")
+}
+
+/// Removes the value of the `b=` tag from a `DKIM-Signature`, `ARC-Message-Signature`, or `ARC-Seal` field.
+#[must_use]
+pub fn without_b_tag(raw: &str) -> String {
+    let Some(colon) = raw.find(':') else {
+        return raw.to_string();
+    };
+    let mut pos = colon + 1;
+    while pos < raw.len() {
+        let semi = raw[pos..].find(';').map(|off| pos + off);
+        let end = semi.unwrap_or(raw.len());
+        if let Some(eq_off) = raw[pos..end].find('=') {
+            let eq = pos + eq_off;
+            let k = raw[pos..eq].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            if k == "b" {
+                let mut keep = end;
+                if semi.is_none() {
+                    while keep > eq + 1 && matches!(raw.as_bytes()[keep - 1], b'\r' | b'\n') {
+                        keep -= 1;
+                    }
+                }
+                let mut out = String::with_capacity(raw.len());
+                out.push_str(&raw[..=eq]);
+                out.push_str(&raw[keep..]);
+                return out;
+            }
+        }
+        pos = end + 1;
+    }
+    raw.to_string()
+}
+
+/// Computes `(sha256_digest, full_canonical_body_len)` over `body` using RFC 6376 §3.4.3/§3.4.4.
+/// When `max_len` is `Some(l)`, hashes at most `l` canonical bytes while still returning the
+/// full canonical body length so the caller can enforce strict `l=` rejection.
+#[must_use]
+pub fn canonicalize_body_sha256(
+    body: &[u8],
+    relaxed: bool,
+    max_len: Option<u64>,
+) -> ([u8; 32], u64) {
+    let mut hasher = Sha256::new();
+    let mut hashed: u64 = 0;
+    let mut feed = |bytes: &[u8]| {
+        if let Some(lim) = max_len {
+            let rem = lim.saturating_sub(hashed) as usize;
+            if rem == 0 {
+                return;
+            }
+            let take = rem.min(bytes.len());
+            hasher.update(&bytes[..take]);
+            hashed += take as u64;
+        } else {
+            hasher.update(bytes);
+            hashed += bytes.len() as u64;
+        }
+    };
+
+    let mut total: u64 = 0;
+    let mut pending_empty: u64 = 0;
+    let mut pos = 0usize;
+    let mut line_buf = Vec::new();
+    while pos < body.len() {
+        let nl = body[pos..].iter().position(|&b| b == b'\n');
+        let stop = nl.map_or(body.len(), |off| pos + off);
+        let line_end = if stop > pos && body[stop - 1] == b'\r' {
+            stop - 1
+        } else {
+            stop
+        };
+        line_buf.clear();
+        if !relaxed {
+            line_buf.extend_from_slice(&body[pos..line_end]);
+        } else {
+            let mut ws = false;
+            for &c in &body[pos..line_end] {
+                if c == b' ' || c == b'\t' {
+                    ws = true;
+                    continue;
+                }
+                if ws {
+                    line_buf.push(b' ');
+                    ws = false;
+                }
+                line_buf.push(c);
+            }
+        }
+        if line_buf.is_empty() {
+            pending_empty += 1;
+        } else {
+            for _ in 0..pending_empty {
+                feed(b"\r\n");
+            }
+            feed(&line_buf);
+            feed(b"\r\n");
+            total += pending_empty * 2 + (line_buf.len() as u64) + 2;
+            pending_empty = 0;
+        }
+        pos = nl.map_or(body.len(), |_| stop + 1);
+    }
+    if total == 0 && !relaxed {
+        feed(b"\r\n");
+        total = 2;
+    }
+    (hasher.finalize().into(), total)
+}
+
+/// Builds the RFC 6376 §5.4.2 signed-header byte sequence for a `DKIM-Signature` or
+/// `ARC-Message-Signature` field at `sig_index`.
+#[must_use]
+pub fn build_signed_headers(
+    sig_index: usize,
+    fields: &[HeaderField],
+    h_tag: &str,
+    relaxed_header: bool,
+) -> Vec<u8> {
+    let mut used = HashSet::new();
+    let mut data = String::new();
+    for name in h_tag
+        .split(':')
+        .map(|x| x.trim().to_ascii_lowercase())
+        .filter(|x| !x.is_empty())
+    {
+        for i in (0..fields.len()).rev() {
+            if i == sig_index || used.contains(&i) || fields[i].name != name {
+                continue;
+            }
+            used.insert(i);
+            data.push_str(&canonicalize_header(&fields[i].raw, relaxed_header));
+            break;
+        }
+    }
+    let self_hdr = canonicalize_header(&without_b_tag(&fields[sig_index].raw), relaxed_header);
+    let trimmed = self_hdr.strip_suffix("\r\n").unwrap_or(&self_hdr);
+    data.push_str(trimmed);
+    // Encode Latin-1 characters back to raw bytes.
+    data.chars().map(|c| c as u8).collect()
+}
+
+/// Verifies a DKIM/ARC cryptographic signature (`b=`) against a DNS key TXT record.
+#[must_use]
+pub fn verify_crypto_signature(alg: &str, record: &str, input: &[u8], sig_b64: &str) -> bool {
+    let kt = Tags::parse(record);
+    let p = kt.get("p").unwrap_or("");
+    if p.is_empty() {
+        return false; // revoked
+    }
+    let kk = kt.get("k").unwrap_or("rsa").to_ascii_lowercase();
+    if (alg == "rsa-sha256") != (kk == "rsa") {
+        return false;
+    }
+    if let Some(kh) = kt.get("h")
+        && !kh
+            .split(':')
+            .any(|x| x.trim().eq_ignore_ascii_case("sha256"))
+    {
+        return false;
+    }
+    let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(sig_b64) else {
+        return false;
+    };
+    let Ok(key_bytes) = base64::engine::general_purpose::STANDARD.decode(p) else {
+        return false;
+    };
+
+    if kk == "rsa" {
+        let Some(rsa_key) = parse_rsa_public_key(&key_bytes) else {
+            return false;
+        };
+        if rsa_key.n().bits() < 1024 {
+            return false;
+        }
+        let Ok(rsa_sig) = RsaSignature::try_from(sig.as_slice()) else {
+            return false;
+        };
+        let vk = RsaVerifyingKey::<Sha256>::new(rsa_key);
+        return vk.verify(input, &rsa_sig).is_ok();
+    }
+    if kk == "ed25519" {
+        let Ok(pk_arr): Result<[u8; 32], _> = key_bytes.try_into() else {
+            return false;
+        };
+        let Ok(vk) = EdVerifyingKey::from_bytes(&pk_arr) else {
+            return false;
+        };
+        let Ok(ed_sig) = EdSignature::from_slice(&sig) else {
+            return false;
+        };
+        // RFC 8463 §3.3: Ed25519-SHA256 signs the SHA-256 digest of the canonicalized headers.
+        let hash = Sha256::digest(input);
+        return vk.verify(&hash, &ed_sig).is_ok();
+    }
+    false
+}
+
+/// Parses `x=` expiry timestamp in Unix seconds (plain decimal digits only).
+#[must_use]
+pub fn parse_expiry(tags: &Tags) -> Option<i64> {
+    let xs = tags.get("x")?;
+    if !xs.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    xs.parse::<i64>().ok()
+}
+
+/// Verifies a single `DKIM-Signature` header against the full message (`raw`).
+///
+/// Enforces strict client-side rules:
+/// - Rejects `rsa-sha1` (only `rsa-sha256` and `ed25519-sha256` count).
+/// - Requires `v=1`, `d=`, `s=`, `bh=`, `b=`, `h=` containing `from`.
+/// - Checks `x=` against `delivered_at` when supplied (else against `now`).
+/// - Checks `t=s` key flag strict `i=` alignment.
+/// - Rejects `l=` when canonicalized body length exceeds `l=`.
+pub fn verify_dkim(
+    dns: &mut BrokeredDnsResolver<'_>,
+    fields: &[HeaderField],
+    sig_index: usize,
+    body: &[u8],
+    delivered_at: Option<i64>,
+    now: i64,
+) -> DkimVerification {
+    let raw = &fields[sig_index].raw;
+    let val = raw.find(':').map_or("", |c| &raw[c + 1..]);
+    let tags = Tags::parse(val);
+    let d = tags.get("d").unwrap_or("").to_ascii_lowercase();
+    let s = tags.get("s").unwrap_or("").to_string();
+    let a = tags.get("a").unwrap_or("").to_ascii_lowercase();
+
+    let make = |status| DkimVerification {
+        status,
+        domain: d.clone(),
+        selector: s.clone(),
+        tags: tags.clone(),
+    };
+
+    let (Some(v), Some(bh), Some(b), Some(h)) =
+        (tags.get("v"), tags.get("bh"), tags.get("b"), tags.get("h"))
+    else {
+        return make(DkimStatus::PermError);
+    };
+    if v != "1" || d.is_empty() || s.is_empty() {
+        return make(DkimStatus::PermError);
+    }
+    let signs_from = h.split(':').any(|x| x.trim().eq_ignore_ascii_case("from"));
+    if !signs_from {
+        return make(DkimStatus::PermError);
+    }
+    let check_time = delivered_at.unwrap_or(now);
+    if let Some(x) = parse_expiry(&tags)
+        && x < check_time
+    {
+        return make(DkimStatus::PermError);
+    }
+    if a != "rsa-sha256" && a != "ed25519-sha256" {
+        return make(DkimStatus::Fail);
+    }
+
+    let c_val = tags
+        .get("c")
+        .unwrap_or("simple/simple")
+        .to_ascii_lowercase();
+    let mut c_parts = c_val.split('/');
+    let relaxed_hdr = c_parts.next() == Some("relaxed");
+    let relaxed_body = c_parts.next() == Some("relaxed");
+
+    let l_limit = match tags.get("l") {
+        None => None,
+        Some(ls) => {
+            if !ls.bytes().all(|ch| ch.is_ascii_digit()) {
+                return make(DkimStatus::PermError);
+            }
+            match ls.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => return make(DkimStatus::PermError),
+            }
+        }
+    };
+
+    // Query DNS key record.
+    let qname = format!("{s}._domainkey.{d}");
+    let answer = dns.query_txt(&qname);
+    if answer.status == DnsQueryStatus::TemporaryFailure {
+        return make(DkimStatus::TempError);
+    }
+    if answer.status != DnsQueryStatus::Success || answer.records.is_empty() {
+        return make(DkimStatus::PermError);
+    }
+    let record = &answer.records[0];
+    let kt = Tags::parse(record);
+    if kt.get("p").unwrap_or("").is_empty() {
+        return make(DkimStatus::PermError); // revoked
+    }
+    // RFC 6376 §3.6.1 key flag t=s: i= domain must equal d=
+    if let Some(flags) = kt.get("t")
+        && flags.split(':').any(|f| f.trim() == "s")
+        && let Some(i_tag) = tags.get("i")
+    {
+        let i_dom = i_tag
+            .rsplit_once('@')
+            .map_or(i_tag, |(_, dom)| dom)
+            .trim_end_matches('.');
+        if !i_dom.eq_ignore_ascii_case(d.trim_end_matches('.')) {
+            return make(DkimStatus::PermError);
+        }
+    }
+
+    // Verify body hash & reject partial-body l=.
+    let (digest, full_body_len) = canonicalize_body_sha256(body, relaxed_body, l_limit);
+    let expected_bh = match base64::engine::general_purpose::STANDARD.decode(bh) {
+        Ok(bytes) => bytes,
+        Err(_) => return make(DkimStatus::Fail),
+    };
+    if digest.as_slice() != expected_bh.as_slice() {
+        return make(DkimStatus::Fail);
+    }
+    if let Some(l) = l_limit
+        && full_body_len > l
+    {
+        return make(DkimStatus::Fail);
+    }
+
+    // Verify header signature b=.
+    let input = build_signed_headers(sig_index, fields, h, relaxed_hdr);
+    if verify_crypto_signature(&a, record, &input, b) {
+        make(DkimStatus::Pass)
+    } else {
+        make(DkimStatus::Fail)
+    }
+}
+
+/// Header-only DKIM check: checks `b=` without the body.
+pub fn verify_dkim_header_only(
+    dns: &mut BrokeredDnsResolver<'_>,
+    fields: &[HeaderField],
+    sig_index: usize,
+    raw_body_len: u64,
+    delivered_at: Option<i64>,
+) -> DkimVerification {
+    let raw = &fields[sig_index].raw;
+    let val = raw.find(':').map_or("", |c| &raw[c + 1..]);
+    let tags = Tags::parse(val);
+    let d = tags.get("d").unwrap_or("").to_ascii_lowercase();
+    let s = tags.get("s").unwrap_or("").to_string();
+    let a = tags.get("a").unwrap_or("").to_ascii_lowercase();
+
+    let make = |status| DkimVerification {
+        status,
+        domain: d.clone(),
+        selector: s.clone(),
+        tags: tags.clone(),
+    };
+
+    let (Some(v), Some(_bh), Some(b), Some(h)) =
+        (tags.get("v"), tags.get("bh"), tags.get("b"), tags.get("h"))
+    else {
+        return make(DkimStatus::PermError);
+    };
+    if v != "1" || d.is_empty() || s.is_empty() {
+        return make(DkimStatus::PermError);
+    }
+    if !h.split(':').any(|x| x.trim().eq_ignore_ascii_case("from")) {
+        return make(DkimStatus::PermError);
+    }
+    if let Some(t) = delivered_at
+        && let Some(x) = parse_expiry(&tags)
+        && x < t
+    {
+        return make(DkimStatus::PermError);
+    }
+    if a != "rsa-sha256" && a != "ed25519-sha256" {
+        return make(DkimStatus::Fail);
+    }
+    if let Some(ls) = tags.get("l") {
+        let Ok(l) = ls.parse::<u64>() else {
+            return make(DkimStatus::Fail);
+        };
+        if l < raw_body_len {
+            return make(DkimStatus::Fail);
+        }
+    }
+
+    let qname = format!("{s}._domainkey.{d}");
+    let answer = dns.query_txt(&qname);
+    if answer.status == DnsQueryStatus::TemporaryFailure {
+        return make(DkimStatus::TempError);
+    }
+    if answer.status != DnsQueryStatus::Success || answer.records.is_empty() {
+        return make(DkimStatus::Fail);
+    }
+    let record = &answer.records[0];
+    let c_val = tags
+        .get("c")
+        .unwrap_or("simple/simple")
+        .to_ascii_lowercase();
+    let relaxed_hdr = c_val.split('/').next() == Some("relaxed");
+    let input = build_signed_headers(sig_index, fields, h, relaxed_hdr);
+    if verify_crypto_signature(&a, record, &input, b) {
+        make(DkimStatus::Pass)
+    } else {
+        make(DkimStatus::Fail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_headers_and_strips_b_tag() {
+        let raw =
+            "DKIM-Signature: v=1; a=rsa-sha256;\r\n\td=example.com; b=AAAA\r\n\tBBBB; bh=CCCC\r\n";
+        let stripped = without_b_tag(raw);
+        assert_eq!(
+            stripped,
+            "DKIM-Signature: v=1; a=rsa-sha256;\r\n\td=example.com; b=; bh=CCCC\r\n"
+        );
+        let canon = canonicalize_header(&stripped, true);
+        assert_eq!(
+            canon,
+            "dkim-signature:v=1; a=rsa-sha256; d=example.com; b=; bh=CCCC\r\n"
+        );
+    }
+
+    #[test]
+    fn canonicalizes_body_simple_and_relaxed() {
+        let body = b"Hello   world  \r\n\r\n\r\n";
+        let (_, len_relaxed) = canonicalize_body_sha256(body, true, None);
+        // "Hello world\r\n" = 13 bytes
+        assert_eq!(len_relaxed, 13);
+
+        let (_, len_simple_empty) = canonicalize_body_sha256(b"", false, None);
+        assert_eq!(len_simple_empty, 2);
+        let (_, len_relaxed_empty) = canonicalize_body_sha256(b"", true, None);
+        assert_eq!(len_relaxed_empty, 0);
+    }
+
+    #[test]
+    fn header_field_names_match_rfc5322_ftext() {
+        let raw = b"From : <a@x.test>\r\nFrom\t: <b@x.test>\r\nFrom\r\n : <c@x.test>\r\n\x0bFrom: <d@x.test>\r\nFrom: <e@x.test>\r\n\r\n";
+        let fields = parse_header_fields(raw);
+        let froms: Vec<&HeaderField> = fields.iter().filter(|f| f.name == "from").collect();
+        // `From :`, `From\t:`, and `From:` are valid From fields; folded `From\r\n :` and `\x0bFrom:` are not.
+        assert_eq!(froms.len(), 3);
+    }
+}

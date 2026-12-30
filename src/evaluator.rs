@@ -179,6 +179,83 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         org
     }
 
+    fn is_author_exact_or_parent(d: &str, author: &str) -> bool {
+        let d = d.trim_end_matches('.').to_ascii_lowercase();
+        let a = author.trim_end_matches('.').to_ascii_lowercase();
+        d == a
+            || (a.len() > d.len() && a.ends_with(&d) && a.as_bytes()[a.len() - d.len() - 1] == b'.')
+    }
+
+    fn matches_forwarder_sealer(&self, d: &str, policy: &AuthPolicy) -> bool {
+        if policy.forwarder_sealers.is_empty() {
+            return false;
+        }
+        let d_norm = d.trim_end_matches('.').to_ascii_lowercase();
+        let d_org = (self.registrable)(&d_norm).unwrap_or_else(|| d_norm.clone());
+        for sealer in &policy.forwarder_sealers {
+            let s_norm = sealer.trim_end_matches('.').to_ascii_lowercase();
+            let s_org = (self.registrable)(&s_norm).unwrap_or(s_norm);
+            if d_org == s_org {
+                return true;
+            }
+            if let Some(pairs) = policy.sealer_signers.get(&s_org)
+                && pairs.iter().any(|p| {
+                    if !p.tenant {
+                        d_org == p.signer
+                    } else {
+                        d_norm.ends_with(&format!(".{}", p.signer))
+                    }
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Selects up to [`MAX_DKIM_SIGNATURES`] `DKIM-Signature` header indices by priority so
+    /// prepended bogus or intermediate relay signatures cannot starve author or sealer signatures:
+    /// 0. `d=` exact match or parent domain of `author`
+    /// 1. `d=` same organizational domain as `author` (or subdomain of `author`)
+    /// 2. `d=` matching configured `forwarder_sealers` / `sealer_signers`
+    /// 3. remaining signatures in original header order.
+    fn select_dkim_signature_indices(
+        &self,
+        fields: &[HeaderField],
+        author: Option<&str>,
+        policy: &AuthPolicy,
+    ) -> Vec<usize> {
+        let mut ranked: Vec<(u8, usize)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name == "dkim-signature")
+            .map(|(idx, f)| {
+                let tags = Tags::parse(f.value());
+                let tier = match Self::try_ldh(tags.get("d")) {
+                    Some(d) => {
+                        if author.is_some_and(|a| Self::is_author_exact_or_parent(&d, a)) {
+                            0
+                        } else if self.same_organization(&d, author) {
+                            1
+                        } else if self.matches_forwarder_sealer(&d, policy) {
+                            2
+                        } else {
+                            3
+                        }
+                    }
+                    None => 3,
+                };
+                (tier, idx)
+            })
+            .collect();
+        ranked.sort_by_key(|&(tier, idx)| (tier, idx));
+        ranked
+            .into_iter()
+            .take(MAX_DKIM_SIGNATURES)
+            .map(|(_, idx)| idx)
+            .collect()
+    }
+
     /// Full verification over the complete raw message bytes.
     pub fn evaluate(
         &mut self,
@@ -191,7 +268,7 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         let fields = parse_header_fields(&raw[..hdr_len]);
         let body = &raw[hdr_len..];
         let mut o = self.evaluate_core(msg, &fields, body, policy, delivered_at);
-        self.apply_history(&fields, msg, &mut o);
+        self.apply_history(&fields, msg, policy, &mut o);
         o
     }
 
@@ -213,11 +290,17 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
             policy,
             delivered_at,
         );
-        self.apply_history(&fields, msg, &mut o);
+        self.apply_history(&fields, msg, policy, &mut o);
         o
     }
 
-    fn apply_history(&self, fields: &[HeaderField], msg: MessageView<'_>, o: &mut AuthOutcome) {
+    fn apply_history(
+        &self,
+        fields: &[HeaderField],
+        msg: MessageView<'_>,
+        policy: &AuthPolicy,
+        o: &mut AuthOutcome,
+    ) {
         let from_count = fields.iter().filter(|f| f.name == "from").count();
         let author = if from_count == 1 {
             msg.from_domain
@@ -234,18 +317,14 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
             return;
         }
         let author = author.as_deref().unwrap();
-        let sigs: Vec<&HeaderField> = fields
-            .iter()
-            .filter(|f| f.name == "dkim-signature")
-            .collect();
-        if sigs.is_empty() {
+        let selected = self.select_dkim_signature_indices(fields, Some(author), policy);
+        if selected.is_empty() {
             o.unsigned_dmarc_fail = true;
             return;
         }
-        let counted: Vec<Tags> = sigs
-            .iter()
-            .take(MAX_DKIM_SIGNATURES)
-            .map(|h| Tags::parse(h.value()))
+        let counted: Vec<Tags> = selected
+            .into_iter()
+            .map(|idx| Tags::parse(fields[idx].value()))
             .collect();
         let own: Vec<&Tags> = counted
             .iter()
@@ -388,13 +467,7 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         let raw_body_len = size.saturating_sub(header_len);
         let list_fields = Self::list_fields(fields);
         let mut results = Vec::new();
-        for (idx, f) in fields.iter().enumerate() {
-            if f.name != "dkim-signature" {
-                continue;
-            }
-            if results.len() >= MAX_DKIM_SIGNATURES {
-                break;
-            }
+        for idx in self.select_dkim_signature_indices(fields, author.as_deref(), policy) {
             let r = verify_dkim_header_only(self.dns, fields, idx, raw_body_len, delivered_at);
             if let Some(dn) = Self::try_ldh(Some(&r.domain)) {
                 o.dkim.push(DkimInfo {
@@ -535,13 +608,7 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         o.source = "local".to_string();
         let list_fields = Self::list_fields(fields);
         let mut results = Vec::new();
-        for (idx, f) in fields.iter().enumerate() {
-            if f.name != "dkim-signature" {
-                continue;
-            }
-            if results.len() >= MAX_DKIM_SIGNATURES {
-                break;
-            }
+        for idx in self.select_dkim_signature_indices(fields, author, policy) {
             let r = verify_dkim(self.dns, fields, idx, body, delivered_at, self.now);
             if let Some(dn) = Self::try_ldh(Some(&r.domain)) {
                 o.dkim.push(DkimInfo {
@@ -1127,5 +1194,146 @@ From: GitHub <noreply@github.com>\r\n\r\nhello";
         let o4 = ev.evaluate(mv, legit_dkim, &policy, None);
         assert_eq!(o4.verdict, "verified");
         assert!(!o4.relay_seal_without_dkim);
+    }
+
+    struct MapDns(HashMap<String, TxtReply>);
+    impl TxtTransport for MapDns {
+        fn ask(&self, name: &str) -> Option<TxtReply> {
+            let key = name.trim_end_matches('.').to_ascii_lowercase();
+            Some(self.0.get(&key).cloned().unwrap_or(TxtReply {
+                status: TxtStatus::NxDomain,
+                records: Vec::new(),
+                ttl: 60,
+            }))
+        }
+    }
+
+    fn sign_ed25519_dkim(
+        signing_key: &ed25519_dalek::SigningKey,
+        domain: &str,
+        selector: &str,
+        from_header: &str,
+        body: &[u8],
+    ) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ed25519_dalek::Signer as _;
+        use sha2::{Digest as _, Sha256};
+
+        let bh = STANDARD.encode(Sha256::digest(body));
+        let sig_no_b = format!(
+            "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/simple; d={domain}; s={selector}; h=from; bh={bh}; b="
+        );
+        let input = format!(
+            "from:{}\r\ndkim-signature:v=1; a=ed25519-sha256; c=relaxed/simple; d={domain}; s={selector}; h=from; bh={bh}; b=",
+            from_header.trim()
+        );
+        let hash = Sha256::digest(input.as_bytes());
+        let sig = signing_key.sign(&hash);
+        format!("{sig_no_b}{}\r\n", STANDARD.encode(sig.to_bytes()))
+    }
+
+    #[test]
+    fn dkim_signature_cap_prioritizes_author_and_sealer_over_prepended_bogus_signatures() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 = STANDARD.encode(key.verifying_key().to_bytes());
+
+        let mut records = HashMap::new();
+        records.insert(
+            "_dmarc.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec!["v=DMARC1; p=reject".to_string()],
+                ttl: 60,
+            },
+        );
+        records.insert(
+            "sel1._domainkey.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec![format!("v=DKIM1; k=ed25519; p={pub_b64}")],
+                ttl: 60,
+            },
+        );
+        records.insert(
+            "fwd1._domainkey.lists.forwarder.org".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec![format!("v=DKIM1; k=ed25519; p={pub_b64}")],
+                ttl: 60,
+            },
+        );
+
+        let body = b"hello world\r\n";
+        let from_val = "Alice <alice@sub.example.com>";
+        let bogus_prefix: String = (0..MAX_DKIM_SIGNATURES)
+            .map(|i| {
+                format!(
+                    "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/simple; d=bogus{i}.invalid; s=s{i}; h=from; bh=AAAA; b=BBBB\r\n"
+                )
+            })
+            .collect();
+
+        // 1. Author parent-domain signature after 5 bogus signatures must still pass full + header-only eval.
+        let author_sig = sign_ed25519_dkim(&key, "example.com", "sel1", from_val, body);
+        let raw_author =
+            format!("{bogus_prefix}{author_sig}From: {from_val}\r\n\r\nhello world\r\n");
+        let mv = MessageView {
+            from_domain: Some("sub.example.com"),
+            multiple_from_domains: false,
+        };
+        let transport = MapDns(records.clone());
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_700_000_000);
+        let mut ev = AuthEvaluator::new(&mut dns, simple_reg, 1_700_000_000);
+        let policy = AuthPolicy::default();
+
+        let full = ev.evaluate(mv, raw_author.as_bytes(), &policy, None);
+        assert_eq!(
+            full.verdict, "verified",
+            "aligned parent DKIM behind 5 bogus sigs must verify: {full:?}"
+        );
+        let hdr_len = header_length(raw_author.as_bytes());
+        let hdr_only = ev.evaluate_header_only(
+            mv,
+            &raw_author.as_bytes()[..hdr_len],
+            raw_author.len() as u64,
+            &policy,
+            None,
+        );
+        assert!(
+            hdr_only.pending_open,
+            "header-only eval behind 5 bogus sigs must stay pending_open: {hdr_only:?}"
+        );
+        assert!(!hdr_only.dmarc_failed);
+
+        // 2. Forwarder sealer signature after 5 bogus signatures must be selected into verified dkim list.
+        let sealer_sig = sign_ed25519_dkim(&key, "lists.forwarder.org", "fwd1", from_val, body);
+        let raw_sealer =
+            format!("{bogus_prefix}{sealer_sig}From: {from_val}\r\n\r\nhello world\r\n");
+        let fwd_policy = AuthPolicy {
+            forwarder_sealers: vec!["forwarder.org".to_string()],
+            ..AuthPolicy::default()
+        };
+        let out_sealer = ev.evaluate(mv, raw_sealer.as_bytes(), &fwd_policy, None);
+        assert!(
+            out_sealer
+                .dkim
+                .iter()
+                .any(|k| k.d == "lists.forwarder.org" && k.result == "pass"),
+            "forwarder sealer DKIM behind 5 bogus sigs must be verified: {:?}",
+            out_sealer.dkim
+        );
+
+        // 3. apply_history must recognize key_gone on author's own signature behind 5 bogus sigs.
+        let missing_author_sig = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/simple; d=example.com; s=rotated; h=from; bh=AAAA; b=BBBB\r\n";
+        let raw_gone =
+            format!("{bogus_prefix}{missing_author_sig}From: {from_val}\r\n\r\nhello world\r\n");
+        let out_gone = ev.evaluate(mv, raw_gone.as_bytes(), &policy, None);
+        assert_eq!(out_gone.verdict, "failed");
+        assert!(
+            out_gone.key_gone,
+            "author rotated/missing key behind 5 bogus sigs must set key_gone: {out_gone:?}"
+        );
     }
 }

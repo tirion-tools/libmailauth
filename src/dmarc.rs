@@ -206,6 +206,15 @@ enum Lookup {
     PermError,
 }
 
+fn is_dmarc_record(r: &str) -> bool {
+    let trimmed = r.trim_start();
+    trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"v=DMARC1"))
+        && (trimmed.len() == 8 || matches!(trimmed.as_bytes()[8], b';' | b' ' | b'\t'))
+}
+
 fn lookup_dmarc_record(dns: &mut BrokeredDnsResolver<'_>, domain: &str) -> Lookup {
     let qname = format!("_dmarc.{domain}");
     let resp = dns.query_txt(&qname);
@@ -218,17 +227,43 @@ fn lookup_dmarc_record(dns: &mut BrokeredDnsResolver<'_>, domain: &str) -> Looku
     let dmarc_recs: Vec<&String> = resp
         .records
         .iter()
-        .filter(|r| {
-            let trimmed = r.trim_start();
-            trimmed.len() >= 8
-                && trimmed[..8].eq_ignore_ascii_case("v=DMARC1")
-                && (trimmed.len() == 8 || matches!(trimmed.as_bytes()[8], b';' | b' ' | b'\t'))
-        })
+        .filter(|r| is_dmarc_record(r))
         .collect();
     match dmarc_recs.len() {
         0 => Lookup::Absent,
         1 => Lookup::Found(dmarc_recs[0].clone()),
         // RFC 7489 §6.6.3: multiple DMARC records at the same name -> discard / treat as absent or permerror.
         _ => Lookup::PermError,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{TxtReply, TxtStatus, TxtTransport};
+
+    struct StaticTxt(Vec<String>);
+
+    impl TxtTransport for StaticTxt {
+        fn ask(&self, _name: &str) -> Option<TxtReply> {
+            Some(TxtReply {
+                status: TxtStatus::Ok,
+                records: self.0.clone(),
+                ttl: 300,
+            })
+        }
+    }
+
+    #[test]
+    fn lookup_dmarc_record_handles_multibyte_utf8_without_panicking() {
+        // C8 regression: multi-byte UTF-8 straddling byte offset 8 ("v=DMARC1") in DNS TXT.
+        assert!(!is_dmarc_record("€€€€"));
+        assert!(!is_dmarc_record("v=DMAR€€"));
+        assert!(is_dmarc_record("v=DMARC1; p=reject"));
+        assert!(is_dmarc_record("  V=dmarc1"));
+        let transport = StaticTxt(vec!["€€€€".into(), "v=DMAR€€".into()]);
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_750_000_000);
+        let res = verify_dmarc(&mut dns, Some("example.com"), &[], &|d| Some(d.to_string()));
+        assert!(matches!(res.status, DmarcStatus::None | DmarcStatus::TempError));
     }
 }

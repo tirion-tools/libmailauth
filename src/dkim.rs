@@ -527,9 +527,13 @@ pub fn verify_dkim_header_only(
     if !h.split(':').any(|x| x.trim().eq_ignore_ascii_case("from")) {
         return make(DkimStatus::PermError);
     }
-    if let Some(t) = delivered_at
-        && let Some(x) = parse_expiry(&tags)
-        && x < t
+    let check_time = delivered_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
+    });
+    if let Some(x) = parse_expiry(&tags)
+        && x < check_time
     {
         return make(DkimStatus::PermError);
     }
@@ -554,6 +558,23 @@ pub fn verify_dkim_header_only(
         return make(DkimStatus::Fail);
     }
     let record = &answer.records[0];
+    let kt = Tags::parse(record);
+    if kt.get("p").unwrap_or("").is_empty() {
+        return make(DkimStatus::PermError); // revoked
+    }
+    // RFC 6376 §3.6.1 key flag t=s: i= domain must equal d=
+    if let Some(flags) = kt.get("t")
+        && flags.split(':').any(|f| f.trim() == "s")
+        && let Some(i_tag) = tags.get("i")
+    {
+        let i_dom = i_tag
+            .rsplit_once('@')
+            .map_or(i_tag, |(_, dom)| dom)
+            .trim_end_matches('.');
+        if !i_dom.eq_ignore_ascii_case(d.trim_end_matches('.')) {
+            return make(DkimStatus::PermError);
+        }
+    }
     let c_val = tags
         .get("c")
         .unwrap_or("simple/simple")
@@ -607,5 +628,90 @@ mod tests {
         let froms: Vec<&HeaderField> = fields.iter().filter(|f| f.name == "from").collect();
         // `From :`, `From\t:`, and `From:` are valid From fields; folded `From\r\n :` and `\x0bFrom:` are not.
         assert_eq!(froms.len(), 3);
+    }
+
+    #[test]
+    fn verify_dkim_header_only_enforces_strict_ts_alignment_revoked_key_and_expiry() {
+        use crate::dns::{TxtReply, TxtStatus, TxtTransport};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        struct MapTxt(Vec<(String, String)>);
+        impl TxtTransport for MapTxt {
+            fn ask(&self, name: &str) -> Option<TxtReply> {
+                let low = name.to_ascii_lowercase();
+                let recs: Vec<String> = self
+                    .0
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(&low))
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                Some(TxtReply {
+                    status: if recs.is_empty() {
+                        TxtStatus::NxDomain
+                    } else {
+                        TxtStatus::Ok
+                    },
+                    records: recs,
+                    ttl: 300,
+                })
+            }
+        }
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        let strict_rec = format!("v=DKIM1; k=ed25519; t=s; p={pk_b64}");
+        let revoked_rec = "v=DKIM1; k=ed25519; p=".to_string();
+
+        let sign_fields = |sig_hdr_no_b: &str| -> Vec<HeaderField> {
+            let mut fields = vec![
+                HeaderField {
+                    name: "dkim-signature".into(),
+                    raw: format!("DKIM-Signature: {sig_hdr_no_b}b=\r\n"),
+                },
+                HeaderField {
+                    name: "from".into(),
+                    raw: "From: alice@sub.example.com\r\n".into(),
+                },
+            ];
+            let input = build_signed_headers(0, &fields, "from", true);
+            let sig = sk.sign(&Sha256::digest(&input));
+            let b_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+            fields[0].raw = format!("DKIM-Signature: {sig_hdr_no_b}b={b_b64}\r\n");
+            fields
+        };
+
+        let transport = MapTxt(vec![
+            ("s1._domainkey.example.com".into(), strict_rec),
+            ("rev._domainkey.example.com".into(), revoked_rec),
+        ]);
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_750_000_000);
+
+        // 1. t=s with i=@sub.example.com != d=example.com -> PermError
+        let sub_fields = sign_fields(
+            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=s1; i=@sub.example.com; h=from; bh=AAAA; ",
+        );
+        let r_sub = verify_dkim_header_only(&mut dns, &sub_fields, 0, 0, Some(1_750_000_000));
+        assert_eq!(r_sub.status, DkimStatus::PermError);
+
+        // 2. t=s with exact i=@example.com == d=example.com -> Pass
+        let exact_fields = sign_fields(
+            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=s1; i=@example.com; h=from; bh=AAAA; ",
+        );
+        let r_exact = verify_dkim_header_only(&mut dns, &exact_fields, 0, 0, Some(1_750_000_000));
+        assert_eq!(r_exact.status, DkimStatus::Pass);
+
+        // 3. Revoked key (p=) -> PermError
+        let rev_fields = sign_fields(
+            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=rev; h=from; bh=AAAA; ",
+        );
+        let r_rev = verify_dkim_header_only(&mut dns, &rev_fields, 0, 0, Some(1_750_000_000));
+        assert_eq!(r_rev.status, DkimStatus::PermError);
+
+        // 4. Expired x= checked even when delivered_at is None -> PermError
+        let exp_fields = sign_fields(
+            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=s1; h=from; x=1000; bh=AAAA; ",
+        );
+        let r_exp = verify_dkim_header_only(&mut dns, &exp_fields, 0, 0, None);
+        assert_eq!(r_exp.status, DkimStatus::PermError);
     }
 }

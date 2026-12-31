@@ -322,8 +322,17 @@ impl ProviderVerdicts {
 
     #[must_use]
     pub fn same_block(f: &[VerdictHeader], a: usize, b: usize, cfg: &VerdictConfig) -> bool {
+        if a >= f.len() || b >= f.len() {
+            return false;
+        }
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-        for item in &f[lo + 1..hi] {
+        if lo == hi {
+            return true;
+        }
+        let Some(between) = f.get(lo + 1..hi) else {
+            return false;
+        };
+        for item in between {
             if Self::BLOCK_PREFIXES
                 .iter()
                 .any(|p| item.name.starts_with(p))
@@ -618,5 +627,20 @@ mod tests {
         let pairs = ProviderVerdicts::parse_pairs("CIP:1.2.3.4;CTRY:US;SCL:5;").unwrap();
         assert_eq!(pairs.get("SCL").map(String::as_str), Some("5"));
         assert!(ProviderVerdicts::parse_pairs("SCL:5;SCL:1;").is_none());
+    }
+
+    #[test]
+    fn same_block_handles_equal_and_out_of_bounds_indices() {
+        // M9 regression: a == b or hi >= f.len() must not panic.
+        let cfg = VerdictConfig::for_stamping_server("mx.example.com");
+        let hdrs = vec![VerdictHeader {
+            index: 0,
+            name: "x-spam-status".into(),
+            value: "No".into(),
+        }];
+        assert!(ProviderVerdicts::same_block(&hdrs, 0, 0, &cfg));
+        assert!(!ProviderVerdicts::same_block(&hdrs, 0, 5, &cfg));
+        assert!(!ProviderVerdicts::same_block(&hdrs, 5, 0, &cfg));
+        assert!(!ProviderVerdicts::same_block(&[], 0, 0, &cfg));
     }
 }

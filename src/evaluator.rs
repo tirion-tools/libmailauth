@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ar::AuthenticationResults;
 use crate::arc::{ArcResult, verify_arc};
 use crate::dkim::{
-    DkimStatus, DkimVerification, HeaderField, header_length, parse_header_fields, verify_dkim,
-    verify_dkim_header_only,
+    DkimStatus, DkimVerification, HeaderField, has_whitespace_only_header_line, header_length,
+    parse_header_fields, verify_dkim, verify_dkim_header_only,
 };
 use crate::dmarc::{DmarcPolicy, DmarcResult, DmarcStatus, verify_dmarc};
 use crate::dns::{BrokeredDnsResolver, KeyRecordState};
@@ -15,6 +15,8 @@ use crate::tags::Tags;
 
 /// Maximum DKIM signatures verified per message.
 pub const MAX_DKIM_SIGNATURES: usize = 5;
+/// Maximum ARC DNS TXT key lookups pre-warmed during header-only evaluation.
+pub const MAX_ARC_PREWARM_LOOKUPS: usize = 8;
 /// Maximum cached organizational-domain lookups.
 pub const MAX_ORG_CACHE: usize = 4096;
 
@@ -265,6 +267,14 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         delivered_at: Option<i64>,
     ) -> AuthOutcome {
         let hdr_len = header_length(raw);
+        if has_whitespace_only_header_line(&raw[..hdr_len]) {
+            return AuthOutcome {
+                source: "local".to_string(),
+                verdict: "failed".to_string(),
+                reason: "ambiguous whitespace-only folded header line".to_string(),
+                ..AuthOutcome::default()
+            };
+        }
         let fields = parse_header_fields(&raw[..hdr_len]);
         let body = &raw[hdr_len..];
         let mut o = self.evaluate_core(msg, &fields, body, policy, delivered_at);
@@ -281,6 +291,14 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
         policy: &AuthPolicy,
         delivered_at: Option<i64>,
     ) -> AuthOutcome {
+        if has_whitespace_only_header_line(header) {
+            return AuthOutcome {
+                source: "local".to_string(),
+                verdict: "failed".to_string(),
+                reason: "ambiguous whitespace-only folded header line".to_string(),
+                ..AuthOutcome::default()
+            };
+        }
         let fields = parse_header_fields(header);
         let mut o = self.evaluate_header_only_core(
             msg,
@@ -558,10 +576,13 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
             }
         }
 
-        // Pre-warm ARC sealer keys and mark pending_open if a listed sealer signed this message.
+        // Pre-warm ARC sealer keys and mark pending_open ONLY when an ARC-Seal from a
+        // configured provider/forwarder sealer is present, deduplicating (s, d) pairs and
+        // capping total DNS TXT lookups per message.
         let mut sealers: Vec<&str> = policy.provider_sealers.iter().map(String::as_str).collect();
         sealers.extend(policy.forwarder_sealers.iter().map(String::as_str));
         if !sealers.is_empty() {
+            let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
             let mut listed_seal = false;
             for f in fields {
                 if f.name != "arc-seal" && f.name != "arc-message-signature" {
@@ -572,20 +593,36 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
                 else {
                     continue;
                 };
-                self.dns.query_txt(&format!("{sel}._domainkey.{d}"));
-                if f.name == "arc-seal" {
-                    let _ = self.org_domain(&d);
-                    if sealers.iter().any(|s| s.eq_ignore_ascii_case(&d)) {
-                        listed_seal = true;
+                let is_seal = f.name == "arc-seal";
+                let is_listed = is_seal && sealers.iter().any(|s| s.eq_ignore_ascii_case(&d));
+                if is_listed {
+                    listed_seal = true;
+                }
+                candidates.push((is_listed, is_seal, sel, d));
+            }
+            if listed_seal {
+                // Prioritize listed-sealer keys first so prepended bogus ARC headers cannot
+                // evict them from the bounded pre-warm budget.
+                candidates.sort_by_key(|(is_listed, _, _, _)| !*is_listed);
+                let mut warmed: HashSet<(String, String)> = HashSet::new();
+                for (_, is_seal, sel, d) in candidates {
+                    if warmed.len() >= MAX_ARC_PREWARM_LOOKUPS {
+                        break;
+                    }
+                    if warmed.insert((sel.clone(), d.clone())) {
+                        self.dns.query_txt(&format!("{sel}._domainkey.{d}"));
+                        if is_seal {
+                            let _ = self.org_domain(&d);
+                        }
                     }
                 }
-            }
-            if listed_seal && o.verdict != "verified" {
-                o.verdict = "none".to_string();
-                o.pending_open = true;
-                o.temporary = false;
-                o.reason
-                    .push_str("; sealed results of a trusted sealer are checked at open");
+                if o.verdict != "verified" {
+                    o.verdict = "none".to_string();
+                    o.pending_open = true;
+                    o.temporary = false;
+                    o.reason
+                        .push_str("; sealed results of a trusted sealer are checked at open");
+                }
             }
         }
 
@@ -1411,6 +1448,213 @@ From: GitHub <noreply@github.com>\r\n\r\nhello";
         assert_eq!(
             intra_out.verdict, "verified",
             "intra-header bare CR is not EOH: {intra_out:?}"
+        );
+
+        // Reverse EOH differential: attacker puts `X-Fold: 1\r\n \r\n` inside signed headers
+        // (or wraps a trusted ARH). Both `evaluate` and `evaluate_header_only` MUST fail closed.
+        let reverse_smuggle = format!(
+            "X-Fold: 1\r\n \r\n{sig}From: {from_val}\r\n\r\nOriginal signed body\r\n"
+        );
+        let rev_full = ev.evaluate(mv, reverse_smuggle.as_bytes(), &policy, None);
+        assert_eq!(rev_full.verdict, "failed", "reverse EOH must fail closed");
+        let rev_hdr_len = header_length(reverse_smuggle.as_bytes());
+        let rev_hdr_only = ev.evaluate_header_only(
+            mv,
+            &reverse_smuggle.as_bytes()[..rev_hdr_len],
+            reverse_smuggle.len() as u64,
+            &policy,
+            None,
+        );
+        assert_eq!(rev_hdr_only.verdict, "failed");
+        assert!(!rev_hdr_only.pending_open);
+    }
+
+    #[test]
+    fn dkim_l_tag_truncation_rejected_even_behind_prepended_tier3_signatures() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ed25519_dalek::Signer as _;
+        use sha2::{Digest as _, Sha256};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let pub_b64 = STANDARD.encode(key.verifying_key().to_bytes());
+        let mut records = HashMap::new();
+        records.insert(
+            "_dmarc.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec!["v=DMARC1; p=reject".to_string()],
+                ttl: 60,
+            },
+        );
+        records.insert(
+            "sel1._domainkey.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec![format!("v=DKIM1; k=ed25519; p={pub_b64}")],
+                ttl: 60,
+            },
+        );
+
+        let sign_with_l = |from_header: &str, signed_prefix: &[u8], l_val: &str| -> String {
+            let bh = STANDARD.encode(Sha256::digest(signed_prefix));
+            let sig_no_b = format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/simple; d=example.com; s=sel1; h=from; l={l_val}; bh={bh}; b="
+            );
+            let input = format!(
+                "from:{}\r\ndkim-signature:v=1; a=ed25519-sha256; c=relaxed/simple; d=example.com; s=sel1; h=from; l={l_val}; bh={bh}; b=",
+                from_header.trim()
+            );
+            let sig = key.sign(&Sha256::digest(input.as_bytes()));
+            format!("{sig_no_b}{}\r\n", STANDARD.encode(sig.to_bytes()))
+        };
+
+        let from_val = "Bank <alerts@example.com>";
+        let prefix = b"Legit prefix\r\n";
+        let full_body = b"Legit prefix\r\nAppended phishing payload!\r\n";
+        let bogus_tier3 = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/simple; d=bogus.invalid; s=b1; h=from; bh=AAAA; b=BBBB\r\n";
+
+        let mv = MessageView {
+            from_domain: Some("example.com"),
+            multiple_from_domains: false,
+        };
+        let transport = MapDns(records);
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_700_000_000);
+        let mut ev = AuthEvaluator::new(&mut dns, simple_reg, 1_700_000_000);
+        let policy = AuthPolicy::default();
+
+        // 1. Exact matching l= passes.
+        let sig_exact = sign_with_l(from_val, prefix, &prefix.len().to_string());
+        let raw_exact = format!("{bogus_tier3}{sig_exact}From: {from_val}\r\n\r\nLegit prefix\r\n");
+        let out_exact = ev.evaluate(mv, raw_exact.as_bytes(), &policy, None);
+        assert_eq!(out_exact.verdict, "verified", "{out_exact:?}");
+
+        // 2. Truncated l= (body appended beyond l=) fails even with prepended tier-3 signature
+        //    reordering o.dkim relative to header order.
+        let raw_trunc = format!(
+            "{bogus_tier3}{sig_exact}From: {from_val}\r\n\r\n{}",
+            std::str::from_utf8(full_body).unwrap()
+        );
+        let out_trunc = ev.evaluate(mv, raw_trunc.as_bytes(), &policy, None);
+        assert_eq!(out_trunc.verdict, "failed", "{out_trunc:?}");
+        assert!(out_trunc.dkim.iter().all(|k| k.result != "pass"));
+
+        // 3. Plus-prefixed l=+14 is rejected in header-only mode too.
+        let sig_plus = sign_with_l(from_val, prefix, "+14");
+        let raw_plus = format!("{sig_plus}From: {from_val}\r\n\r\nLegit prefix\r\n");
+        let hdr_len = header_length(raw_plus.as_bytes());
+        let out_plus = ev.evaluate_header_only(
+            mv,
+            &raw_plus.as_bytes()[..hdr_len],
+            raw_plus.len() as u64,
+            &policy,
+            None,
+        );
+        assert_eq!(out_plus.verdict, "failed", "{out_plus:?}");
+    }
+
+    #[test]
+    fn header_only_arc_prewarm_requires_listed_sealer_and_caps_deduped_lookups() {
+        use std::sync::Mutex;
+
+        struct RecordingDns(Mutex<Vec<String>>);
+        impl TxtTransport for RecordingDns {
+            fn ask(&self, name: &str) -> Option<TxtReply> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(name.trim_end_matches('.').to_ascii_lowercase());
+                Some(TxtReply {
+                    status: TxtStatus::NxDomain,
+                    records: Vec::new(),
+                    ttl: 60,
+                })
+            }
+        }
+
+        let policy = AuthPolicy {
+            provider_sealers: vec!["google.com".to_string()],
+            ..AuthPolicy::default()
+        };
+        let mv = MessageView {
+            from_domain: Some("example.com"),
+            multiple_from_domains: false,
+        };
+
+        // 1. 20 attacker ARC-Seal headers with NO configured sealer -> 0 ARC DNS lookups!
+        let mut unlisted_hdr = String::new();
+        for i in 1..=20 {
+            unlisted_hdr.push_str(&format!(
+                "ARC-Seal: i={i}; a=rsa-sha256; cv=pass; d=evil{i}.example; s=s{i}; b=AAAA\r\n"
+            ));
+        }
+        unlisted_hdr.push_str("From: Alice <alice@example.com>\r\n\r\n");
+        let rec1 = RecordingDns(Mutex::new(Vec::new()));
+        let mut dns1 = BrokeredDnsResolver::new(Vec::new(), &rec1, |_| {}, || 1_700_000_000);
+        let mut ev1 = AuthEvaluator::new(&mut dns1, simple_reg, 1_700_000_000);
+        let o1 = ev1.evaluate_header_only(
+            mv,
+            unlisted_hdr.as_bytes(),
+            unlisted_hdr.len() as u64 + 10,
+            &policy,
+            None,
+        );
+        assert!(!o1.pending_open);
+        let arc_queries1: Vec<String> = rec1
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("._domainkey."))
+            .cloned()
+            .collect();
+        assert!(
+            arc_queries1.is_empty(),
+            "unlisted ARC headers must trigger 0 DNS lookups, got: {arc_queries1:?}"
+        );
+
+        // 2. 15 unique attacker ARC-Seal headers + duplicates + 1 configured sealer `google.com`
+        //    -> deduplicated, capped at MAX_ARC_PREWARM_LOOKUPS (8), and `google.com` prioritized!
+        let mut listed_hdr = String::new();
+        for i in 1..=15 {
+            listed_hdr.push_str(&format!(
+                "ARC-Seal: i={i}; a=rsa-sha256; cv=pass; d=hop{i}.example; s=s{i}; b=AAAA\r\n"
+            ));
+            listed_hdr.push_str(&format!(
+                "ARC-Message-Signature: i={i}; a=rsa-sha256; d=hop{i}.example; s=s{i}; h=from; bh=AAAA; b=BBBB\r\n"
+            ));
+        }
+        listed_hdr.push_str(
+            "ARC-Seal: i=16; a=rsa-sha256; cv=pass; d=google.com; s=arc-2024; b=AAAA\r\n",
+        );
+        listed_hdr.push_str("From: Alice <alice@example.com>\r\n\r\n");
+
+        let rec2 = RecordingDns(Mutex::new(Vec::new()));
+        let mut dns2 = BrokeredDnsResolver::new(Vec::new(), &rec2, |_| {}, || 1_700_000_000);
+        let mut ev2 = AuthEvaluator::new(&mut dns2, simple_reg, 1_700_000_000);
+        let o2 = ev2.evaluate_header_only(
+            mv,
+            listed_hdr.as_bytes(),
+            listed_hdr.len() as u64 + 10,
+            &policy,
+            None,
+        );
+        assert!(o2.pending_open);
+        let arc_queries2: Vec<String> = rec2
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("._domainkey."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            arc_queries2.len(),
+            MAX_ARC_PREWARM_LOOKUPS,
+            "ARC pre-warm lookups must be capped at {MAX_ARC_PREWARM_LOOKUPS}, got: {arc_queries2:?}"
+        );
+        assert!(
+            arc_queries2.contains(&"arc-2024._domainkey.google.com".to_string()),
+            "configured sealer key must be prioritized: {arc_queries2:?}"
         );
     }
 }

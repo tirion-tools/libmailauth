@@ -59,34 +59,80 @@ pub struct DkimVerification {
 }
 
 /// Returns true when a raw header line (bytes before `\n`) consists solely of ASCII
-/// whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`), matching `mail-parser`'s header terminator.
+/// whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`).
 #[inline]
-fn is_eoh_line(raw_line: &[u8]) -> bool {
+fn is_ascii_ws_line(raw_line: &[u8]) -> bool {
     raw_line
         .iter()
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0C'))
 }
 
+/// Returns true when a raw header line (bytes before `\n`) terminates the header block,
+/// matching `mail-parser 0.11.9`'s exact FWS/EOH semantics:
+/// - Before any header line has been seen (`!seen_header`), any line containing solely ASCII
+///   whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`) is EOH.
+/// - After at least one header line has been seen (`seen_header`), a line starting with `' '`
+///   or `'\t'` is a folded continuation (FWS, matching `mail-parser`'s `try_next_is_space()`),
+///   NOT EOH; lines containing only `'\r'` / `'\x0C'` (or starting with `'\r'` / `'\x0C'`
+///   followed by ASCII whitespace) ARE EOH.
+#[inline]
+fn is_eoh_line(raw_line: &[u8], seen_header: bool) -> bool {
+    if !is_ascii_ws_line(raw_line) {
+        return false;
+    }
+    if seen_header && matches!(raw_line.first(), Some(b' ' | b'\t')) {
+        return false;
+    }
+    true
+}
+
 /// Byte offset of the end of the header block (including the separating blank line).
 ///
-/// Terminates at the earliest line containing only ASCII whitespace before `\n`
-/// (`\n`, `\r\n`, `\r\r\n`, `\r\n \r\n`, etc.), matching `mail-parser` so bare-CR or
-/// whitespace-only blank lines cannot split DKIM body hashing from rendered body content.
+/// Matches `mail-parser`'s exact FWS/EOH boundary so bare-CR (`\r\r\n`) or form-feed blank
+/// lines cannot split DKIM body hashing from rendered body content, while folded continuation
+/// lines starting with SP/HTAB remain inside the header block.
 #[must_use]
 pub fn header_length(raw: &[u8]) -> usize {
     let mut pos = 0usize;
+    let mut seen_header = false;
     while pos < raw.len() {
         if let Some(off) = raw[pos..].iter().position(|&b| b == b'\n') {
             let line_end = pos + off;
-            if is_eoh_line(&raw[pos..line_end]) {
+            if is_eoh_line(&raw[pos..line_end], seen_header) {
                 return line_end + 1;
             }
+            seen_header = true;
             pos = line_end + 1;
         } else {
             return raw.len();
         }
     }
     raw.len()
+}
+
+/// Returns true when `header` contains a folded whitespace-only line (`\n[ \t]+\r?\n` or
+/// any `[ \t]`-leading ASCII-whitespace-only line before EOH). Such lines are treated as FWS
+/// continuations by `mail-parser` but as EOH by strict RFC 5322 parsers, enabling header/body
+/// smuggling differentials.
+#[must_use]
+pub fn has_whitespace_only_header_line(header: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut seen_header = false;
+    while pos < header.len() {
+        let Some(off) = header[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line = &header[pos..pos + off];
+        if is_eoh_line(line, seen_header) {
+            return false;
+        }
+        if seen_header && is_ascii_ws_line(line) {
+            return true;
+        }
+        seen_header = true;
+        pos += off + 1;
+    }
+    false
 }
 
 /// Parses a raw header block into unfolded-boundary [`HeaderField`] entries (CRLF line endings).
@@ -112,10 +158,11 @@ pub fn parse_header_fields(header: &[u8]) -> Vec<HeaderField> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     for line in text.split("\r\n") {
-        if is_eoh_line(line.as_bytes()) {
+        let seen_header = !cur.is_empty();
+        if is_eoh_line(line.as_bytes(), seen_header) {
             break;
         }
-        if (line.starts_with(' ') || line.starts_with('\t')) && !cur.is_empty() {
+        if (line.starts_with(' ') || line.starts_with('\t')) && seen_header {
             cur.push_str(line);
             cur.push_str("\r\n");
             continue;
@@ -553,8 +600,11 @@ pub fn verify_dkim_header_only(
         return make(DkimStatus::Fail);
     }
     if let Some(ls) = tags.get("l") {
+        if !ls.bytes().all(|ch| ch.is_ascii_digit()) {
+            return make(DkimStatus::PermError);
+        }
         let Ok(l) = ls.parse::<u64>() else {
-            return make(DkimStatus::Fail);
+            return make(DkimStatus::PermError);
         };
         if l < raw_body_len {
             return make(DkimStatus::Fail);
@@ -725,5 +775,62 @@ mod tests {
         );
         let r_exp = verify_dkim_header_only(&mut dns, &exp_fields, 0, 0, None);
         assert_eq!(r_exp.status, DkimStatus::PermError);
+    }
+
+    #[test]
+    fn eoh_and_fws_match_mail_parser_and_detect_whitespace_only_header_lines() {
+        // 1. At offset 0 (before any header), any ASCII-whitespace-only line is EOH.
+        for leading in [
+            &b" \r\nFrom: a@b\r\n\r\n"[..],
+            b"\t\r\nFrom: a@b\r\n\r\n",
+            b"\r\r\nFrom: a@b\r\n\r\n",
+            b"\x0C \r\nFrom: a@b\r\n\r\n",
+            b"\nFrom: a@b\r\n\r\n",
+        ] {
+            let nl = leading.iter().position(|&b| b == b'\n').unwrap();
+            assert_eq!(header_length(leading), nl + 1);
+            assert!(parse_header_fields(leading).is_empty());
+            assert!(!has_whitespace_only_header_line(leading));
+        }
+
+        // 2. After a header line, `\r\n \r\n` and `\r\n\t\r\n` are FWS continuations (NOT EOH),
+        //    matching mail-parser's `try_next_is_space()`, AND flagged by
+        //    `has_whitespace_only_header_line`.
+        let folded_sp = b"X-Fold: 1\r\n \r\nFrom: a@example.com\r\n\r\nBody";
+        let expected_hdr_len = b"X-Fold: 1\r\n \r\nFrom: a@example.com\r\n\r\n".len();
+        assert_eq!(header_length(folded_sp), expected_hdr_len);
+        let fields = parse_header_fields(&folded_sp[..expected_hdr_len]);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].name, "x-fold");
+        assert_eq!(fields[1].name, "from");
+        assert!(has_whitespace_only_header_line(
+            &folded_sp[..expected_hdr_len]
+        ));
+
+        let folded_tab = b"X-Fold: 1\n\t\nFrom: a@example.com\n\nBody";
+        assert_eq!(
+            header_length(folded_tab),
+            b"X-Fold: 1\n\t\nFrom: a@example.com\n\n".len()
+        );
+        assert!(has_whitespace_only_header_line(folded_tab));
+
+        // 3. After a header line, `\r\r\n`, `\r\r\r\n`, `\x0C\r\n`, `\x0C \r\n` ARE EOH.
+        for sep in [&b"\r\r\n"[..], b"\r\r\r\n", b"\x0C\r\n", b"\x0C \r\n"] {
+            let mut raw = b"From: a@example.com\r\n".to_vec();
+            raw.extend_from_slice(sep);
+            let eoh = raw.len();
+            raw.extend_from_slice(b"Body line\r\n\r\n");
+            assert_eq!(header_length(&raw), eoh, "sep={sep:?}");
+            let parsed = parse_header_fields(&raw[..eoh]);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].name, "from");
+            assert!(!has_whitespace_only_header_line(&raw[..eoh]));
+        }
+
+        // 4. Legitimate folded continuation and whitespace-only lines in the BODY do not trigger.
+        let clean = b"Subject: hello\r\n world\r\nFrom: a@example.com\r\n\r\n \r\n\t\r\nBody";
+        let clean_hdr = header_length(clean);
+        assert!(!has_whitespace_only_header_line(&clean[..clean_hdr]));
+        assert!(!has_whitespace_only_header_line(clean));
     }
 }

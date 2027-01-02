@@ -162,6 +162,13 @@ fn verify_ams(
     {
         return false;
     }
+    // RFC 8617 §4.1.2: AMS MUST NOT use the l= body-length tag, and MUST sign From.
+    if tags.get("l").is_some() {
+        return false;
+    }
+    if !h.split(':').any(|x| x.trim().eq_ignore_ascii_case("from")) {
+        return false;
+    }
     let c_val = tags
         .get("c")
         .unwrap_or("simple/simple")
@@ -170,14 +177,7 @@ fn verify_ams(
     let relaxed_hdr = c_parts.next() == Some("relaxed");
     let relaxed_body = c_parts.next() == Some("relaxed");
 
-    let l_limit = match tags.get("l") {
-        None => None,
-        Some(ls) => match ls.parse::<u64>() {
-            Ok(n) => Some(n),
-            Err(_) => return false,
-        },
-    };
-    let (digest, _) = canonicalize_body_sha256(body, relaxed_body, l_limit);
+    let (digest, _) = canonicalize_body_sha256(body, relaxed_body, None);
     let Ok(expected_bh) = base64::engine::general_purpose::STANDARD.decode(bh) else {
         return false;
     };
@@ -233,4 +233,114 @@ fn verify_seal(
         return false;
     }
     verify_crypto_signature(&a_low, &answer.records[0], &input, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dkim::parse_header_fields;
+    use crate::dns::{TxtReply, TxtStatus, TxtTransport};
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    struct MapTxt(Vec<(String, String)>);
+    impl TxtTransport for MapTxt {
+        fn ask(&self, name: &str) -> Option<TxtReply> {
+            let low = name.to_ascii_lowercase();
+            let recs: Vec<String> = self
+                .0
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(&low))
+                .map(|(_, v)| v.clone())
+                .collect();
+            Some(TxtReply {
+                status: if recs.is_empty() {
+                    TxtStatus::NxDomain
+                } else {
+                    TxtStatus::Ok
+                },
+                records: recs,
+                ttl: 300,
+            })
+        }
+    }
+
+    fn build_arc_message(
+        sk: &SigningKey,
+        ams_h: &str,
+        ams_l: Option<u64>,
+        body: &[u8],
+    ) -> Vec<HeaderField> {
+        let (digest, _) = canonicalize_body_sha256(body, true, ams_l);
+        let bh = base64::engine::general_purpose::STANDARD.encode(digest);
+        let l_part = ams_l.map_or(String::new(), |n| format!(" l={n};"));
+        let aar_raw = "ARC-Authentication-Results: i=1; mx.sealer.test; dmarc=pass header.from=example.com\r\n";
+        let ams_no_b = format!(
+            "ARC-Message-Signature: i=1; a=ed25519-sha256; c=relaxed/relaxed; d=sealer.test; s=arc1; h={ams_h};{l_part} bh={bh}; b=\r\n"
+        );
+        let mut fields = parse_header_fields(
+            format!(
+                "{aar_raw}{ams_no_b}From: Alice <alice@example.com>\r\nSubject: Hi\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let ams_input = build_signed_headers(1, &fields, ams_h, true);
+        let ams_sig = sk.sign(&Sha256::digest(&ams_input));
+        let ams_b64 = base64::engine::general_purpose::STANDARD.encode(ams_sig.to_bytes());
+        let ams_raw = format!(
+            "ARC-Message-Signature: i=1; a=ed25519-sha256; c=relaxed/relaxed; d=sealer.test; s=arc1; h={ams_h};{l_part} bh={bh}; b={ams_b64}\r\n"
+        );
+
+        let seal_no_b =
+            "ARC-Seal: i=1; a=ed25519-sha256; cv=none; d=sealer.test; s=arc1; b=\r\n";
+        let mut seal_data = String::new();
+        seal_data.push_str(&canonicalize_header(aar_raw, true));
+        seal_data.push_str(&canonicalize_header(&ams_raw, true));
+        let stripped = canonicalize_header(&without_b_tag(seal_no_b), true);
+        seal_data.push_str(stripped.strip_suffix("\r\n").unwrap_or(&stripped));
+        let seal_sig = sk.sign(&Sha256::digest(seal_data.as_bytes()));
+        let seal_b64 = base64::engine::general_purpose::STANDARD.encode(seal_sig.to_bytes());
+        let seal_raw = format!(
+            "ARC-Seal: i=1; a=ed25519-sha256; cv=none; d=sealer.test; s=arc1; b={seal_b64}\r\n"
+        );
+
+        fields = parse_header_fields(
+            format!(
+                "{seal_raw}{ams_raw}{aar_raw}From: Alice <alice@example.com>\r\nSubject: Hi\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        fields
+    }
+
+    #[test]
+    fn verify_ams_rejects_l_tag_and_requires_from_in_h() {
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        let transport = MapTxt(vec![(
+            "arc1._domainkey.sealer.test".into(),
+            format!("v=DKIM1; k=ed25519; p={pk_b64}"),
+        )]);
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_750_000_000);
+        let body = b"Signed ARC body\r\n";
+
+        // 1. Valid ARC chain with h=from:subject and no l= passes.
+        let valid_fields = build_arc_message(&sk, "from:subject", None, body);
+        assert!(verify_arc(&mut dns, &valid_fields, body).pass);
+
+        // 2. AMS with l= tag (even matching body length) MUST fail per RFC 8617 §4.1.2.
+        let with_l_exact = build_arc_message(&sk, "from:subject", Some(body.len() as u64), body);
+        assert!(!verify_arc(&mut dns, &with_l_exact, body).pass);
+
+        let with_l_trunc = build_arc_message(&sk, "from:subject", Some(6), body);
+        assert!(!verify_arc(&mut dns, &with_l_trunc, body).pass);
+
+        // 3. AMS omitting `from` in h= MUST fail.
+        let no_from = build_arc_message(&sk, "subject", None, body);
+        assert!(!verify_arc(&mut dns, &no_from, body).pass);
+
+        // 4. Case-insensitive / padded `From` in h= passes.
+        let upper_from = build_arc_message(&sk, "Subject : FROM", None, body);
+        assert!(verify_arc(&mut dns, &upper_from, body).pass);
+    }
 }

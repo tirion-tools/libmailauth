@@ -67,20 +67,57 @@ fn is_ascii_ws_line(raw_line: &[u8]) -> bool {
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0C'))
 }
 
+/// Returns true when a raw header line (bytes before `\n`) contains at least one
+/// non-ASCII-whitespace byte before a `:` delimiter, matching `mail-parser 0.11.9`'s
+/// `parse_header_name()`.
+#[inline]
+fn line_has_header_name(raw_line: &[u8]) -> bool {
+    let mut saw_non_ws = false;
+    for &b in raw_line {
+        if b == b':' {
+            if saw_non_ws {
+                return true;
+            }
+        } else if !b.is_ascii_whitespace() {
+            saw_non_ws = true;
+        }
+    }
+    false
+}
+
+/// Updates `in_header_field` after consuming a non-EOH header line (bytes before `\n`),
+/// matching `mail-parser 0.11.9`'s exact `parse_headers` / `parse_header_name` semantics:
+/// - While inside an open header field (`in_header_field`), a line starting with SP/HT is
+///   an FWS continuation (`in_header_field` stays `true`).
+/// - Any non-FWS line opens a header field (`true`) only when it has a non-whitespace byte
+///   before `:`; any non-FWS colonless line resets `in_header_field = false`.
+/// - When `!in_header_field`, a non-EOH SP/HT-prefixed line enters `mail-parser`'s outer
+///   loop (which skips leading whitespace and calls `parse_header_name`), so it opens a
+///   header field iff `line_has_header_name(raw_line)` (and is flagged by
+///   [`has_colonless_followed_by_fws`]).
+#[inline]
+fn next_in_header_field(raw_line: &[u8], in_header_field: bool) -> bool {
+    if in_header_field && matches!(raw_line.first(), Some(b' ' | b'\t')) {
+        true
+    } else {
+        line_has_header_name(raw_line)
+    }
+}
+
 /// Returns true when a raw header line (bytes before `\n`) terminates the header block,
 /// matching `mail-parser 0.11.9`'s exact FWS/EOH semantics:
-/// - Before any header line has been seen (`!seen_header`), any line containing solely ASCII
-///   whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`) is EOH.
-/// - After at least one header line has been seen (`seen_header`), a line starting with `' '`
+/// - When not inside an open header field (`!in_header_field`), any line containing solely
+///   ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`) is EOH.
+/// - While inside an open header field (`in_header_field`), a line starting with `' '`
 ///   or `'\t'` is a folded continuation (FWS, matching `mail-parser`'s `try_next_is_space()`),
 ///   NOT EOH; lines containing only `'\r'` / `'\x0C'` (or starting with `'\r'` / `'\x0C'`
 ///   followed by ASCII whitespace) ARE EOH.
 #[inline]
-fn is_eoh_line(raw_line: &[u8], seen_header: bool) -> bool {
+fn is_eoh_line(raw_line: &[u8], in_header_field: bool) -> bool {
     if !is_ascii_ws_line(raw_line) {
         return false;
     }
-    if seen_header && matches!(raw_line.first(), Some(b' ' | b'\t')) {
+    if in_header_field && matches!(raw_line.first(), Some(b' ' | b'\t')) {
         return false;
     }
     true
@@ -88,20 +125,22 @@ fn is_eoh_line(raw_line: &[u8], seen_header: bool) -> bool {
 
 /// Byte offset of the end of the header block (including the separating blank line).
 ///
-/// Matches `mail-parser`'s exact FWS/EOH boundary so bare-CR (`\r\r\n`) or form-feed blank
-/// lines cannot split DKIM body hashing from rendered body content, while folded continuation
-/// lines starting with SP/HTAB remain inside the header block.
+/// Matches `mail-parser`'s exact FWS/EOH boundary so bare-CR (`\r\r\n`), form-feed blank
+/// lines, or whitespace-only lines after colonless lines cannot split DKIM body hashing from
+/// rendered body content, while folded continuation lines starting with SP/HTAB remain inside
+/// an open header field.
 #[must_use]
 pub fn header_length(raw: &[u8]) -> usize {
     let mut pos = 0usize;
-    let mut seen_header = false;
+    let mut in_header_field = false;
     while pos < raw.len() {
         if let Some(off) = raw[pos..].iter().position(|&b| b == b'\n') {
             let line_end = pos + off;
-            if is_eoh_line(&raw[pos..line_end], seen_header) {
+            let line = &raw[pos..line_end];
+            if is_eoh_line(line, in_header_field) {
                 return line_end + 1;
             }
-            seen_header = true;
+            in_header_field = next_in_header_field(line, in_header_field);
             pos = line_end + 1;
         } else {
             return raw.len();
@@ -111,26 +150,62 @@ pub fn header_length(raw: &[u8]) -> usize {
 }
 
 /// Returns true when `header` contains a folded whitespace-only line (`\n[ \t]+\r?\n` or
-/// any `[ \t]`-leading ASCII-whitespace-only line before EOH). Such lines are treated as FWS
-/// continuations by `mail-parser` but as EOH by strict RFC 5322 parsers, enabling header/body
-/// smuggling differentials.
+/// any `[ \t]`-leading ASCII-whitespace-only line inside an open header field before EOH).
+/// Such lines are treated as FWS continuations by `mail-parser` but as EOH by strict RFC 5322
+/// parsers, enabling header/body smuggling differentials.
 #[must_use]
 pub fn has_whitespace_only_header_line(header: &[u8]) -> bool {
     let mut pos = 0usize;
-    let mut seen_header = false;
+    let mut in_header_field = false;
     while pos < header.len() {
-        let Some(off) = header[pos..].iter().position(|&b| b == b'\n') else {
-            break;
+        let nl = header[pos..].iter().position(|&b| b == b'\n').map(|o| pos + o);
+        let line = match nl {
+            Some(end) => &header[pos..end],
+            None => &header[pos..],
         };
-        let line = &header[pos..pos + off];
-        if is_eoh_line(line, seen_header) {
+        if is_eoh_line(line, in_header_field) {
             return false;
         }
-        if seen_header && is_ascii_ws_line(line) {
+        if in_header_field && is_ascii_ws_line(line) {
             return true;
         }
-        seen_header = true;
-        pos += off + 1;
+        in_header_field = next_in_header_field(line, in_header_field);
+        pos = match nl {
+            Some(end) => end + 1,
+            None => break,
+        };
+    }
+    false
+}
+
+/// Returns true when `header` contains a non-EOH SP/HT-prefixed line when no header field is
+/// currently open (e.g. a colonless line followed by a SP/HT-prefixed line like
+/// `NoColon\r\n Subject: FAKE\r\n`, or a leading SP/HT header line).
+///
+/// `mail-parser` skips leading ASCII whitespace outside an open header field and parses
+/// `Subject: FAKE` as a real header, whereas RFC 5322/DKIM verifiers treat it as either a
+/// continuation or invalid field name — enabling DKIM header injection differentials.
+#[must_use]
+pub fn has_colonless_followed_by_fws(header: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut in_header_field = false;
+    while pos < header.len() {
+        let nl = header[pos..].iter().position(|&b| b == b'\n').map(|o| pos + o);
+        let line = match nl {
+            Some(end) => &header[pos..end],
+            None => &header[pos..],
+        };
+        if is_eoh_line(line, in_header_field) {
+            return false;
+        }
+        if !in_header_field && matches!(line.first(), Some(b' ' | b'\t')) {
+            return true;
+        }
+        in_header_field = next_in_header_field(line, in_header_field);
+        pos = match nl {
+            Some(end) => end + 1,
+            None => break,
+        };
     }
     false
 }
@@ -157,12 +232,12 @@ pub fn parse_header_fields(header: &[u8]) -> Vec<HeaderField> {
 
     let mut fields = Vec::new();
     let mut cur = String::new();
+    let mut in_header_field = false;
     for line in text.split("\r\n") {
-        let seen_header = !cur.is_empty();
-        if is_eoh_line(line.as_bytes(), seen_header) {
+        if is_eoh_line(line.as_bytes(), in_header_field) {
             break;
         }
-        if (line.starts_with(' ') || line.starts_with('\t')) && seen_header {
+        if (line.starts_with(' ') || line.starts_with('\t')) && in_header_field {
             cur.push_str(line);
             cur.push_str("\r\n");
             continue;
@@ -170,6 +245,7 @@ pub fn parse_header_fields(header: &[u8]) -> Vec<HeaderField> {
         if !cur.is_empty() {
             fields.push(make_field(std::mem::take(&mut cur)));
         }
+        in_header_field = next_in_header_field(line.as_bytes(), false);
         cur.push_str(line);
         cur.push_str("\r\n");
     }
@@ -832,5 +908,28 @@ mod tests {
         let clean_hdr = header_length(clean);
         assert!(!has_whitespace_only_header_line(&clean[..clean_hdr]));
         assert!(!has_whitespace_only_header_line(clean));
+        assert!(!has_colonless_followed_by_fws(&clean[..clean_hdr]));
+
+        // 5. Colonless line resets `in_header_field = false`, so a following ` \r\n` IS EOH
+        //    (matching `mail-parser`), and a colonless line followed by a SP/HT-prefixed line
+        //    (`NoColon\r\n Subject: FAKE\r\n`) is detected by `has_colonless_followed_by_fws`.
+        let colonless_eoh = b"From: a@b\r\nNoColon\r\n \r\nBody";
+        assert_eq!(header_length(colonless_eoh), b"From: a@b\r\nNoColon\r\n \r\n".len());
+        let cf = parse_header_fields(colonless_eoh);
+        assert_eq!(cf.len(), 2);
+        assert_eq!(cf[0].name, "from");
+        assert_eq!(cf[1].name, "");
+        assert!(!has_whitespace_only_header_line(colonless_eoh));
+        assert!(!has_colonless_followed_by_fws(colonless_eoh));
+
+        let injected = b"From: a@b\r\nNoColon\r\n Subject: FAKE\r\n\r\nBody";
+        assert!(has_colonless_followed_by_fws(injected));
+        let injected_top = b"NoColon\r\n Subject: FAKE\r\nFrom: a@b\r\n\r\nBody";
+        assert!(has_colonless_followed_by_fws(injected_top));
+        let colon_only_ws = b"From: a@b\r\n: no_name\r\n \r\nBody";
+        assert_eq!(
+            header_length(colon_only_ws),
+            b"From: a@b\r\n: no_name\r\n \r\n".len()
+        );
     }
 }

@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use crate::ar::AuthenticationResults;
 use crate::arc::{ArcResult, verify_arc};
 use crate::dkim::{
-    DkimStatus, DkimVerification, HeaderField, has_whitespace_only_header_line, header_length,
-    parse_header_fields, verify_dkim, verify_dkim_header_only,
+    DkimStatus, DkimVerification, HeaderField, has_colonless_followed_by_fws,
+    has_whitespace_only_header_line, header_length, parse_header_fields, verify_dkim,
+    verify_dkim_header_only,
 };
 use crate::dmarc::{DmarcPolicy, DmarcResult, DmarcStatus, verify_dmarc};
 use crate::dns::{BrokeredDnsResolver, KeyRecordState};
@@ -271,7 +272,17 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
             return AuthOutcome {
                 source: "local".to_string(),
                 verdict: "failed".to_string(),
+                pending_open: false,
                 reason: "ambiguous whitespace-only folded header line".to_string(),
+                ..AuthOutcome::default()
+            };
+        }
+        if has_colonless_followed_by_fws(&raw[..hdr_len]) {
+            return AuthOutcome {
+                source: "local".to_string(),
+                verdict: "failed".to_string(),
+                pending_open: false,
+                reason: "ambiguous colonless header line followed by FWS".to_string(),
                 ..AuthOutcome::default()
             };
         }
@@ -295,7 +306,17 @@ impl<'a, 'b, F: Fn(&str) -> Option<String>> AuthEvaluator<'a, 'b, F> {
             return AuthOutcome {
                 source: "local".to_string(),
                 verdict: "failed".to_string(),
+                pending_open: false,
                 reason: "ambiguous whitespace-only folded header line".to_string(),
+                ..AuthOutcome::default()
+            };
+        }
+        if has_colonless_followed_by_fws(header) {
+            return AuthOutcome {
+                source: "local".to_string(),
+                verdict: "failed".to_string(),
+                pending_open: false,
+                reason: "ambiguous colonless header line followed by FWS".to_string(),
                 ..AuthOutcome::default()
             };
         }
@@ -1656,5 +1677,121 @@ From: GitHub <noreply@github.com>\r\n\r\nhello";
             arc_queries2.contains(&"arc-2024._domainkey.google.com".to_string()),
             "configured sealer key must be prioritized: {arc_queries2:?}"
         );
+    }
+
+    #[test]
+    fn colonless_followed_by_fws_and_colonless_eoh_fail_closed_in_evaluator() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        struct MapTxt(Vec<(String, String)>);
+        impl TxtTransport for MapTxt {
+            fn ask(&self, name: &str) -> Option<TxtReply> {
+                let low = name.trim_end_matches('.').to_ascii_lowercase();
+                let recs: Vec<String> = self
+                    .0
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(&low))
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                Some(TxtReply {
+                    status: if recs.is_empty() {
+                        TxtStatus::NxDomain
+                    } else {
+                        TxtStatus::Ok
+                    },
+                    records: recs,
+                    ttl: 300,
+                })
+            }
+        }
+
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        let transport = MapTxt(vec![
+            (
+                "s1._domainkey.example.com".into(),
+                format!("v=DKIM1; k=ed25519; p={pk_b64}"),
+            ),
+            (
+                "_dmarc.example.com".into(),
+                "v=DMARC1; p=reject".into(),
+            ),
+        ]);
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_750_000_000);
+        let mut ev = AuthEvaluator::new(&mut dns, simple_reg, 1_750_000_000);
+        let policy = AuthPolicy::default();
+        let mv = MessageView {
+            from_domain: Some("example.com"),
+            multiple_from_domains: false,
+        };
+
+        // 1. Validly DKIM-signed message with `NoColon\r\n Subject: FAKE\r\n` prepended:
+        //    must fail closed (`verdict == "failed"`, `pending_open == false`) in BOTH
+        //    `evaluate` and `evaluate_header_only`!
+        let body = b"Legit body\r\n";
+        let (bh_bytes, _) = crate::dkim::canonicalize_body_sha256(body, true, None);
+        let bh_b64 = base64::engine::general_purpose::STANDARD.encode(bh_bytes);
+        let sig_no_b = format!(
+            "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=s1; h=from:subject; bh={bh_b64}; b=\r\n"
+        );
+        let clean_fields = vec![
+            HeaderField {
+                name: "dkim-signature".into(),
+                raw: sig_no_b.clone(),
+            },
+            HeaderField {
+                name: "from".into(),
+                raw: "From: a@example.com\r\n".into(),
+            },
+            HeaderField {
+                name: "subject".into(),
+                raw: "Subject: Legit\r\n".into(),
+            },
+        ];
+        let input = crate::dkim::build_signed_headers(0, &clean_fields, "from:subject", true);
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode(sk.sign(&Sha256::digest(&input)).to_bytes());
+        let dkim_hdr = format!(
+            "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=s1; h=from:subject; bh={bh_b64}; b={sig_b64}\r\n"
+        );
+
+        let clean_raw = format!("{dkim_hdr}From: a@example.com\r\nSubject: Legit\r\n\r\nLegit body\r\n");
+        let o_clean = ev.evaluate(mv, clean_raw.as_bytes(), &policy, None);
+        assert_eq!(o_clean.verdict, "verified", "{o_clean:?}");
+
+        let injected_raw = format!(
+            "NoColon\r\n Subject: FAKE\r\n{dkim_hdr}From: a@example.com\r\nSubject: Legit\r\n\r\nLegit body\r\n"
+        );
+        let o_full = ev.evaluate(mv, injected_raw.as_bytes(), &policy, None);
+        assert_eq!(o_full.verdict, "failed", "{o_full:?}");
+        assert!(!o_full.pending_open, "{o_full:?}");
+
+        let hdr_end = header_length(injected_raw.as_bytes());
+        let o_hdr = ev.evaluate_header_only(
+            mv,
+            &injected_raw.as_bytes()[..hdr_end],
+            injected_raw.len() as u64,
+            &policy,
+            None,
+        );
+        assert_eq!(o_hdr.verdict, "failed", "{o_hdr:?}");
+        assert!(!o_hdr.pending_open, "{o_hdr:?}");
+
+        // 2. EOH mismatch after colonless line (`From: a@b\r\nNoColon\r\n \r\nBody`):
+        //    body starts immediately after ` \r\n`, so prepending `NoColon\r\n \r\nInjected\r\n\r\n`
+        //    splits body hashing at ` \r\n` (matching mail-parser) and breaks DKIM bh=.
+        let eoh_smuggled = format!(
+            "{dkim_hdr}From: a@example.com\r\nSubject: Legit\r\nNoColon\r\n \r\nInjected\r\n\r\nLegit body\r\n"
+        );
+        let smuggled_eoh = header_length(eoh_smuggled.as_bytes());
+        assert!(
+            eoh_smuggled.as_bytes()[smuggled_eoh..].starts_with(b"Injected\r\n"),
+            "EOH after colonless line must stop at ` \\r\\n`"
+        );
+        let o_eoh = ev.evaluate(mv, eoh_smuggled.as_bytes(), &policy, None);
+        assert_eq!(o_eoh.verdict, "failed", "{o_eoh:?}");
+        assert!(!o_eoh.pending_open, "{o_eoh:?}");
     }
 }

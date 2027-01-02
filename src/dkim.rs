@@ -58,23 +58,35 @@ pub struct DkimVerification {
     pub tags: Tags,
 }
 
-/// Byte offset of the end of the header block (including the separating blank line).
-#[must_use]
-pub fn header_length(raw: &[u8]) -> usize {
-    if let Some(pos) = find_bytes(raw, b"\r\n\r\n") {
-        return pos + 4;
-    }
-    if let Some(pos) = find_bytes(raw, b"\n\n") {
-        return pos + 2;
-    }
-    raw.len()
+/// Returns true when a raw header line (bytes before `\n`) consists solely of ASCII
+/// whitespace (`' '`, `'\t'`, `'\r'`, `'\x0C'`), matching `mail-parser`'s header terminator.
+#[inline]
+fn is_eoh_line(raw_line: &[u8]) -> bool {
+    raw_line
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0C'))
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+/// Byte offset of the end of the header block (including the separating blank line).
+///
+/// Terminates at the earliest line containing only ASCII whitespace before `\n`
+/// (`\n`, `\r\n`, `\r\r\n`, `\r\n \r\n`, etc.), matching `mail-parser` so bare-CR or
+/// whitespace-only blank lines cannot split DKIM body hashing from rendered body content.
+#[must_use]
+pub fn header_length(raw: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if let Some(off) = raw[pos..].iter().position(|&b| b == b'\n') {
+            let line_end = pos + off;
+            if is_eoh_line(&raw[pos..line_end]) {
+                return line_end + 1;
+            }
+            pos = line_end + 1;
+        } else {
+            return raw.len();
+        }
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    raw.len()
 }
 
 /// Parses a raw header block into unfolded-boundary [`HeaderField`] entries (CRLF line endings).
@@ -100,7 +112,7 @@ pub fn parse_header_fields(header: &[u8]) -> Vec<HeaderField> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     for line in text.split("\r\n") {
-        if line.is_empty() {
+        if is_eoh_line(line.as_bytes()) {
             break;
         }
         if (line.starts_with(' ') || line.starts_with('\t')) && !cur.is_empty() {

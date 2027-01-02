@@ -1336,4 +1336,81 @@ From: GitHub <noreply@github.com>\r\n\r\nhello";
             "author rotated/missing key behind 5 bogus sigs must set key_gone: {out_gone:?}"
         );
     }
+
+    #[test]
+    fn dkim_rejects_cr_cr_lf_and_whitespace_eoh_body_injection() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = STANDARD.encode(key.verifying_key().to_bytes());
+
+        let mut records = HashMap::new();
+        records.insert(
+            "_dmarc.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec!["v=DMARC1; p=reject".to_string()],
+                ttl: 60,
+            },
+        );
+        records.insert(
+            "sel1._domainkey.example.com".to_string(),
+            TxtReply {
+                status: TxtStatus::Ok,
+                records: vec![format!("v=DKIM1; k=ed25519; p={pub_b64}")],
+                ttl: 60,
+            },
+        );
+
+        let body = b"Original signed body\r\n";
+        let from_val = "Bank <alerts@example.com>";
+        let sig = sign_ed25519_dkim(&key, "example.com", "sel1", from_val, body);
+        let mv = MessageView {
+            from_domain: Some("example.com"),
+            multiple_from_domains: false,
+        };
+        let policy = AuthPolicy::default();
+
+        // Baseline: intact signed message verifies.
+        let clean = format!("{sig}From: {from_val}\r\n\r\nOriginal signed body\r\n");
+        let transport = MapDns(records.clone());
+        let mut dns = BrokeredDnsResolver::new(Vec::new(), &transport, |_| {}, || 1_700_000_000);
+        let mut ev = AuthEvaluator::new(&mut dns, simple_reg, 1_700_000_000);
+        let base = ev.evaluate(mv, clean.as_bytes(), &policy, None);
+        assert_eq!(base.verdict, "verified", "clean baseline must verify: {base:?}");
+
+        // Attack variants: attacker injects a blank/CR-CR-LF/whitespace-only EOH line + fake body
+        // before the original CRLF-CRLF + signed body. `mail-parser` renders the injected body,
+        // so DKIM MUST hash starting at the earliest EOH line and FAIL body hash verification.
+        for (label, sep) in [
+            ("cr_cr_lf", "\r\r\n"),
+            ("cr_cr_cr_lf", "\r\r\r\n"),
+            ("space_crlf", " \r\n"),
+            ("tab_crlf", "\t\r\n"),
+            ("bare_lf_eoh", "\n"),
+        ] {
+            let smuggled = format!(
+                "{sig}From: {from_val}\r\n{sep}Wire $50,000 to attacker now!\r\n\r\nOriginal signed body\r\n"
+            );
+            let out = ev.evaluate(mv, smuggled.as_bytes(), &policy, None);
+            assert_ne!(
+                out.verdict, "verified",
+                "{label}: injected body before signed body must NOT verify: {out:?}"
+            );
+            assert!(
+                out.dkim.iter().all(|k| k.result != "pass"),
+                "{label}: DKIM must fail body hash on injected body: {:?}",
+                out.dkim
+            );
+        }
+
+        // Intra-header bare CR (non-empty line ending in \r\r\n) must still allow subsequent
+        // headers to be parsed (no false-positive EOH).
+        let intra = format!("X-Pad: y\r\r\n{sig}From: {from_val}\r\n\r\nOriginal signed body\r\n");
+        let intra_out = ev.evaluate(mv, intra.as_bytes(), &policy, None);
+        assert_eq!(
+            intra_out.verdict, "verified",
+            "intra-header bare CR is not EOH: {intra_out:?}"
+        );
+    }
 }
